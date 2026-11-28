@@ -1,5 +1,5 @@
+import { StudioImagePicker, useStudioImagePicker } from "./StudioImagePicker";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { OpenInComfy } from "./OpenInComfy";
 import type { CastCard } from "../../server/shared";
 import { api } from "../api";
 
@@ -94,6 +94,9 @@ function RefThumb({ file, onRemove }: { file: File; onRemove: () => void }) {
 /** Character Studio: photo → add elements → picture (repeat) → approve → character board. */
 export function CharacterStudio(p: { images: CastCard[]; onNewCards: (cards: CastCard[]) => void; onUse: (card: CastCard) => void; say: (m: string) => void }) {
   const [file, setFile] = useState<File | null>(null);
+  const picker = useStudioImagePicker(1);
+  const selectedModel = picker.models.find(m => m.id === picker.model);
+  const extraRefs = Math.max(0, Math.min(3, (selectedModel?.maxRefs ?? 0) - 1));
   const [base, setBase] = useState<CastCard | null>(null); // the picture being edited, once it is on the server
   const [name, setName] = useState("");
   const [picked, setPicked] = useState<string[]>([]);
@@ -156,12 +159,13 @@ export function CharacterStudio(p: { images: CastCard[]; onNewCards: (cards: Cas
   const toggle = (label: string) => setPicked((xs) => (xs.includes(label) ? xs.filter((x) => x !== label) : [...xs, label]));
 
   const makePicture = async (from: CastCard | null = base) => {
-    if (!hasPhoto || busy) return;
+    if (!hasPhoto || busy || !picker.model || refs.length > extraRefs) return;
     setError(null);
     setBoard(null);
     setBusy({ kind: "picture", since: Date.now() });
     try {
       const r = await api.studioPicture({
+        model: picker.model,
         file: from ? undefined : file ?? undefined,
         baseId: from?.id,
         name: name.trim() || "Character",
@@ -193,11 +197,11 @@ export function CharacterStudio(p: { images: CastCard[]; onNewCards: (cards: Cas
   };
 
   const makeBoard = async () => {
-    if (!current || busy) return;
+    if (!current || busy || !picker.model) return;
     setError(null);
     setBusy({ kind: "board", since: Date.now() });
     try {
-      const card = await api.studioBoard({ pictureId: current.id, name: name.trim() || "Character", size: "2K" });
+      const card = await api.studioBoard({ model: picker.model, pictureId: current.id, name: name.trim() || "Character", size: "2K" });
       setBoard(card);
       p.onNewCards([card]);
     } catch (e) {
@@ -218,7 +222,7 @@ export function CharacterStudio(p: { images: CastCard[]; onNewCards: (cards: Cas
         <div>
           <h2>Character Studio</h2>
           <p>Start from a photo, add what you want, check the picture, then turn it into a character board for your videos.</p>
-          <OpenInComfy say={p.say} settings={() => ({ tool: "image", elements: picked.map((l) => ADD_BY_LABEL.get(l) ?? l), prompt: note })} />
+          <StudioImagePicker picker={picker} />
         </div>
         <ol className="cs-steps" aria-label="Steps">
           {["Photo", "Add elements", "Picture", "Character board"].map((s, i) => (
@@ -292,14 +296,16 @@ export function CharacterStudio(p: { images: CastCard[]; onNewCards: (cards: Cas
             <span className="field-label">Reference pictures (optional)</span>
             <div className="cs-refs">
               {refs.map((f, i) => <RefThumb key={`${f.name}-${i}`} file={f} onRemove={() => setRefs((xs) => xs.filter((_, k) => k !== i))} />)}
-              {refs.length < 3 && (
+              {refs.length < extraRefs && (
                 <button className="cs-ref add" onClick={() => refInput.current?.click()} disabled={!hasPhoto || !!busy} title="Add a picture of an item to copy, like specific glasses">+</button>
               )}
             </div>
-            <small className="cs-hint">Show the exact glasses, hat or outfit you want; it is copied onto the character.</small>
-            <input ref={refInput} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={(e) => { setRefs((xs) => [...xs, ...Array.from(e.target.files ?? [])].slice(0, 3)); e.target.value = ""; }} />
+            <small className="cs-hint">{refs.length > extraRefs
+              ? "Remove extra reference pictures or choose a model with more reference slots."
+              : extraRefs > 0 ? `Add up to ${extraRefs} pictures of the items you want to use.` : "The character photo uses this model’s reference slot."}</small>
+            <input ref={refInput} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={(e) => { setRefs((xs) => [...xs, ...Array.from(e.target.files ?? [])].slice(0, extraRefs)); e.target.value = ""; }} />
           </div>
-          <button className="generate" onClick={() => void makePicture()} disabled={!hasPhoto || !changes || !!busy}>
+          <button className="generate" onClick={() => void makePicture()} disabled={!hasPhoto || !changes || !!busy || !picker.model || refs.length > extraRefs}>
             {busy?.kind === "picture" ? "Making the picture…" : current ? "Make a new picture" : "Make picture"}
           </button>
         </section>
@@ -347,8 +353,8 @@ export function CharacterStudio(p: { images: CastCard[]; onNewCards: (cards: Cas
                 </div>
               )}
               <div className="cs-actions">
-                <button className="accent" onClick={makeBoard} disabled={!!busy}>{busy?.kind === "board" ? "Making the board…" : "Looks good: make the character board"}</button>
-                <button onClick={() => void makePicture()} disabled={!!busy || !changes}>Try again</button>
+                <button className="accent" onClick={makeBoard} disabled={!!busy || !picker.model}>{busy?.kind === "board" ? "Making the board…" : "Looks good: make the character board"}</button>
+                <button onClick={() => void makePicture()} disabled={!!busy || !changes || !picker.model || refs.length > extraRefs}>Try again</button>
                 <button onClick={continueFrom} disabled={!!busy}>Keep editing this one</button>
               </div>
             </>

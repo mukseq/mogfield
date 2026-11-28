@@ -4,12 +4,15 @@
 // they survive a restart.
 
 import { existsSync, readFileSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { fitTake, h3Frames, h3Size } from "./providers/h3Cloud.js";
 import { join } from "node:path";
+import { jsonStore } from "./jsonStore.js";
 import { DATA_DIR, RENDER_DIR } from "./config.js";
 import { runFrames } from "./frames.js";
-import { frameAt, joinContinuation } from "./media.js";
+import { frameAt, joinContinuation, probe } from "./media.js";
 import { generateFromPrompt } from "./providers/comfyRouter.js";
 import { OwnedMap, onPurged } from "./scope.js";
 import { runCatalogModel } from "./providers/catalog.js";
@@ -32,7 +35,8 @@ function load() {
 }
 load();
 
-const save = () => writeFile(FILE, JSON.stringify(takes.all(), null, 2)).catch(() => {});
+const writeTakes = jsonStore(FILE);
+const save = () => writeTakes(takes.all()).catch(error => console.error("Could not persist take history:", error.message));
 onPurged(() => void save());
 
 export function listTakes(): T2vTake[] {
@@ -65,16 +69,28 @@ const media = (file: string) => `/media/renders/${file}`;
 const workflowOf = (outPath: string, file: string) => (existsSync(outPath.replace(/\.mp4$/, ".workflow.json")) ? media(file.replace(/\.mp4$/, ".workflow.json")) : undefined);
 
 /** A video that starts on a start frame and/or lands on an end frame. */
-export function startFramesTake(o: { prompt: string; model: FrameModel; quality: string; seconds: number; aspect: T2vAspect; audio: boolean; start?: { id: string; path: string }; end?: { id: string; path: string }; refs?: { id: string; path: string }[] }): T2vTake {
+export function startFramesTake(o: { prompt: string; model: FrameModel; quality: string; seconds: number; aspect: T2vAspect; audio: boolean; start?: { id: string; path: string }; end?: { id: string; path: string }; refs?: { id: string; path: string }[]; refVideo?: { id: string; path: string } }): T2vTake {
   const id = randomUUID().slice(0, 8);
   const take: T2vTake = {
-    id, kind: "frames", prompt: o.prompt, imageIds: (o.refs ?? []).map((r) => r.id), startFrameId: o.start?.id, endFrameId: o.end?.id, model: o.model, quality: o.quality, seconds: o.seconds, aspect: o.aspect, audio: o.audio,
+    id, kind: "frames", clipId: o.refVideo?.id, prompt: o.prompt, imageIds: (o.refs ?? []).map((r) => r.id), startFrameId: o.start?.id, endFrameId: o.end?.id, model: o.model, quality: o.quality, seconds: o.seconds, aspect: o.aspect, audio: o.audio,
     status: "running", progress: 0, message: "Starting", createdAt: Date.now(),
   };
   const file = `frames-${id}.mp4`;
   const outPath = join(RENDER_DIR, file);
   return run(take, async (hooks) => {
-    await runFrames({ model: o.model, prompt: o.prompt, startFrame: o.start?.path, endFrame: o.end?.path, refs: o.refs?.map((r) => r.path), quality: o.quality, seconds: o.seconds, aspect: T2V_ASPECTS[o.aspect], audio: o.audio }, outPath, hooks);
+    const inputs = { model: o.model, prompt: o.prompt, startFrame: o.start?.path, endFrame: o.end?.path, refs: o.refs?.map((r) => r.path), quality: o.quality, seconds: o.seconds, aspect: T2V_ASPECTS[o.aspect], audio: o.audio };
+    if (o.refVideo) {
+      const source = await probe(o.refVideo.path);
+      const dir = await mkdtemp(join(tmpdir(), "mogfield-h3-ref-"));
+      try {
+        const path = join(dir, "reference.mp4");
+        const { width, height } = h3Size(source.width / source.height, o.quality);
+        await fitTake(o.refVideo.path, path, width, height, h3Frames(Math.min(source.duration, 15)));
+        await runFrames({ ...inputs, refVideo: { path, audio: source.hasAudio } }, outPath, hooks);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    } else await runFrames(inputs, outPath, hooks);
     return { url: media(file), workflowUrl: workflowOf(outPath, file) };
   });
 }
@@ -110,7 +126,7 @@ export function startExtend(o: { clipId: string; clipPath: string; from: number;
 }
 
 export function isFrameModel(m: unknown): m is FrameModel {
-  return typeof m === "string" && m in FRAME_MODELS;
+  return typeof m === "string" && Object.hasOwn(FRAME_MODELS, m);
 }
 
 export function startTake(o: { prompt: string; imageIds: string[]; imagePaths: string[]; model: string; quality: string; seconds: number; aspect: T2vAspect; audio: boolean; catalog?: boolean }): T2vTake {

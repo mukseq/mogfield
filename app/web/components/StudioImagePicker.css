@@ -1,0 +1,6 @@
+.studio-image-picker { padding: 10px; min-width: 0; }
+.studio-image-picker .vp-chip { display: flex; flex-direction: column; align-items: stretch; gap: 4px; border-radius: 8px; background: transparent; }
+.studio-image-picker select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.studio-image-picker .vp-warn { display: block; padding: 6px 10px; }
+.studio-image-page .vp-chip input { color: var(--text); border: 0; border-bottom: 1px solid var(--text-2); background: transparent; width: 10em; max-width: 100%; }
+.studio-image-page .vp-ref-row { max-height: 12rem; overflow-y: auto; }

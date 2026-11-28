@@ -12,7 +12,7 @@ import { buildRefVideoPrompt } from "./pipeline.js";
 import { seedanceText } from "./providers/schemaFill.js";
 import { refVideoGraph } from "./providers/refVideo.js";
 import { seedanceGraph, seedanceNodeModel } from "./providers/seedanceWorkflow.js";
-import { FRAME_MODELS, RESHOOT_ANGLES, T2V_ASPECTS, type FrameModel, type ReshootAngle, type T2vAspect } from "./shared.js";
+import { FRAME_MODELS, H3_LORAS, isLocalH3, RESHOOT_ANGLES, T2V_ASPECTS, type FrameModel, type ReshootAngle, type T2vAspect } from "./shared.js";
 import { extendPrompt } from "./t2v.js";
 
 type Graph = Record<string, { class_type: string; inputs: Record<string, unknown>; _meta?: { title: string } }>;
@@ -29,6 +29,9 @@ export interface ExportRequest {
   start?: boolean;
   end?: boolean;
   refs?: number;
+  refVideo?: boolean;
+  styleImage?: boolean;
+  lora?: string;
   /** Swap / Restyle: how many character pictures. */
   characters?: number;
   angle?: string;
@@ -49,7 +52,7 @@ async function takeGraph(model: string, r: ExportRequest, prompt: string, second
   const quality = r.quality ?? "720p";
   if (model.startsWith("h3:")) return (await loadGraph("backlot_h3_swap")) as Graph;
   if (model.startsWith("comfyui:")) return (await loadGraph("backlot_recast")) as Graph;
-  if (model.startsWith("pika:")) return framesGraph({ model: "pika-h3", prompt: h3Tags(prompt), refs: image ? [image] : [], refVideo: { path: "take.mp4", audio: true }, quality, seconds, aspect, audio: true }).graph as Graph;
+  if (model.startsWith("native:") || model.startsWith("pika:")) return framesGraph({ model: model.startsWith("native:") ? "native-h3" : "pika-h3", prompt: h3Tags(prompt), characterLoraFile: model === "native:base-swap" ? H3_LORAS.find(l => l.id === r.lora)?.file || undefined : undefined, refs: [image, r.styleImage ? "style.png" : undefined].filter((p): p is string => !!p), refVideo: { path: "take.mp4", audio: true }, quality, seconds, aspect, audio: true }).graph as Graph;
   if (model.startsWith("refv:")) return refVideoGraph({ model: model.slice(5), prompt, video: "take.mp4", image, quality, seconds }).graph;
   if (/ltx-2-5-(fast|pro)/.test(model) || /minimax-h3$/.test(model)) {
     const id: FrameModel = model.includes("ltx-2-5-pro") ? "ltx-2-5-pro" : model.includes("ltx") ? "ltx-2-5-fast" : "h3";
@@ -70,8 +73,8 @@ export async function exportWorkflow(r: ExportRequest): Promise<{ name: string; 
     const m = FRAME_MODELS[frameModel];
     if (r.start || r.end || m.text || m.needsStart) {
       const start = r.start || m.needsStart ? "start-frame.png" : undefined;
-      const refs = frameModel === "pika-h3" && !start ? placeholders(Math.min(PIKA_MAX_REFS, r.refs ?? 0), "reference") : undefined;
-      return { name: "create", graph: framesGraph({ model: frameModel, prompt, startFrame: start, endFrame: r.end && (start || !m.text) ? "end-frame.png" : undefined, refs, quality, seconds, aspect, audio: r.audio !== false }).graph };
+      const refs = isLocalH3(frameModel) && !start ? placeholders(Math.min(PIKA_MAX_REFS, r.refs ?? 0), "reference") : undefined;
+      return { name: "create", graph: framesGraph({ model: frameModel, prompt, startFrame: start, endFrame: r.end && (start || !m.text) ? "end-frame.png" : undefined, refs, refVideo: isLocalH3(frameModel) && r.refVideo && !start ? { path: "reference.mp4", audio: true } : undefined, quality, seconds, aspect, audio: r.audio !== false }).graph };
     }
     const images = placeholders(Math.min(4, r.refs ?? 0), "reference");
     const text = seedanceText({ prompt, imageUrls: images });
@@ -103,6 +106,7 @@ export async function exportWorkflow(r: ExportRequest): Promise<{ name: string; 
     characters: r.tool === "reshoot" ? 0 : Math.max(0, Math.min(4, r.characters ?? 1)),
     reshoot: r.tool === "reshoot" ? angle ?? "orbit_left" : undefined,
     style: r.style,
+    styleImage: r.styleImage,
     setting: r.setting,
     keepScene: r.tool === "swap" && !r.setting,
     direction: prompt || undefined,

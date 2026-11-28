@@ -124,7 +124,7 @@ export function EasyPanel(p: {
   });
 
   const current = p.models.find((m) => m.id === p.model) ?? p.models[0];
-  const h3 = !!current?.id.startsWith("h3:") || current?.id === "pika:h3-flex-swap"; // a swap keeps the scene as it is
+  const h3 = !!current?.id.startsWith("h3:") || (current?.id === "pika:h3-flex-swap" || current?.id === "native:base-swap"); // a swap keeps the scene as it is
   const needsCharacter = current?.inputMode !== "text-only" && current?.inputMode !== "text-image";
   const ready = !!p.clip && (!needsCharacter || p.characters.length > 0) && !!current?.available;
   const reason = !p.clip ? "Add a video" : needsCharacter && !p.characters.length ? "Add at least one character" : current && !current.available ? `${current.label} isn't connected yet` : null;
@@ -211,7 +211,7 @@ export function EasyPanel(p: {
 
         <ModelPicker models={p.models} model={p.model} setModel={p.setModel} quality={p.quality} setQuality={p.setQuality} />
         {current?.loras && <LoraToggle loras={current.loras} lora={p.lora} setLora={p.setLora} />}
-        <OpenInComfy settings={() => ({ tool: "swap", mode: "recast", model: p.model, quality: p.quality, prompt: p.promptOn ? p.prompt : "", characters: p.characters.length || 1, seconds: p.trim.end - p.trim.start, aspect: p.clip && p.clip.width < p.clip.height ? "9:16" : "16:9" })} />
+        <OpenInComfy settings={() => ({ tool: "swap", lora: p.lora, mode: "recast", model: p.model, quality: p.quality, prompt: p.promptOn ? p.prompt : "", characters: p.characters.length || 1, seconds: p.trim.end - p.trim.start, aspect: p.clip && p.clip.width < p.clip.height ? "9:16" : "16:9" })} />
       </div>
 
       <div className="panel-foot">

@@ -28,6 +28,9 @@ export const MODEL_FILES: Record<string, ModelFile> = {
   // Pika H3 Flex adapters
   "pika_h3_flex_fl2va_v1_bf16.safetensors": { dir: "loras", url: `${H3}/loras/pika_h3_flex_fl2va_v1_bf16.safetensors` },
   "pika_h3_flex_ref2va_v1_bf16.safetensors": { dir: "loras", url: `${H3}/loras/pika_h3_flex_ref2va_v1_bf16.safetensors` },
+  "minimax_h3_dmd_fl2va_8step_turbo_pruned.safetensors": { dir: "loras", url: "https://huggingface.co/drbaph/MiniMax-H3-Turbo-Lora-ComfyUI/resolve/main/experimental/minimax_h3_dmd_fl2va_8step_turbo_pruned.safetensors" },
+  "minimax_h3_dmd_ref2va_8step_turbo_pruned.safetensors": { dir: "loras", url: "https://huggingface.co/drbaph/MiniMax-H3-Turbo-Lora-ComfyUI/resolve/main/experimental/minimax_h3_dmd_ref2va_8step_turbo_pruned.safetensors" },
+  "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors": { dir: "loras", url: "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors" },
   // H3 character swap
   "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors": { dir: "loras", url: "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors" },
   "h3_character_swap_v1.5.safetensors": { dir: "loras", url: "https://huggingface.co/akatz-ai/MiniMax-H3-Character-Swap-LoRA/resolve/main/h3_character_swap_v1.5.safetensors", note: "MiniMax H3 Community License: excludes the EU, UK, US and South Korea" },

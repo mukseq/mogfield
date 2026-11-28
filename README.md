@@ -1,3 +1,19 @@
+# Mogfield film studio
+
+This fork adds a Director selector, reusable image assets and native MiniMax H3 shooting. Mogfield runs as a Node application alongside an existing ComfyUI server.
+
+1. In `app/`, run `npm ci`, copy `.env.example` to `.env`, and set `COMFY_BASE_URL` to your running ComfyUI (for example `http://127.0.0.1:7801/ComfyBackendDirect` for SwarmUI on its default port). Set `BACKLOT_HOST=127.0.0.1` to serve the studio on loopback.
+2. Run `npm run build` and `npm start`. Open the local studio on port 8787 and select LOCAL. Native image and H3 workflows use ComfyUI’s prompt, upload and history endpoints.
+3. In **Agent → Director**, choose local Ollama, OpenAI, or Grok. Local defaults to `granite4:3b`. Optional hosted providers read `OPENAI_API_KEY`, `XAI_API_KEY`, or `GEMINI_API_KEY` from the server. Restart after configuring a key. Selecting a hosted provider sends that request and its selected inputs to that service.
+4. In **Image**, choose a compatible local checkpoint, GPT Image, Grok Imagine or Google Nano Banana. Name the prop, location, cast reference or keyframe. Qwen Image 2.1 supports reference edits. Krea 2 and Z-Image recipes create images from text. To register another checkpoint family or a favorite ComfyUI graph, follow [Add a local image workflow](docs/local-image-workflows.md).
+5. In **Agent**, approve a storyboard and choose assets for each shot. Native H3 FL2VA uses endpoint frames. Ref2VA uses separate image or video references. Review the generated shots and download the assembled film. **Video → Create** also produces independent takes.
+
+For SwarmUI, open **LOCAL → Where it runs**, enter your SwarmUI address with `/ComfyBackendDirect` appended, click **Check**, and then **Use this**. Mogfield reads the nodes and model paths registered by the selected backend. A separate ComfyUI installation or Python environment is unnecessary. The first capability check can take several seconds on a large installation.
+
+Native H3 is the base option for both shot modes. Pika Flex, DMD Turbo and LightX2V Turbo appear as separate profiles. Check availability per shot mode in **Where it runs**. Depth is a separate tool. A native reference shot can run with just the H3 models and its image or clip.
+
+The upstream guide follows. Its Comfy Cloud setup and bulk model download are optional for this fork.
+
 > MOGFIELD is my submission for the ComfyUI challenge: an open-source take on a simple,
 > all-in-one AI video studio, built on ComfyUI workflows and the Comfy API.
 >

@@ -391,7 +391,7 @@ export function App() {
       ...(level === "easy" || mode === "recast" ? { model, quality, castIds: casts.filter((c) => c.kind === "character").map((c) => c.id) } : {}),
       ...(approvedPreparation && useDepth ? { preparationId: approvedPreparation.id } : {}),
       ...(useDepth ? {} : { useDepth: false }),
-      ...(model.startsWith("h3:") ? { lora } : {}),
+      ...(model.startsWith("h3:") || model === "native:base-swap" ? { lora } : {}),
     };
     try {
       const r = await api.render(params);
@@ -406,7 +406,7 @@ export function App() {
 
   /** Restyle tab: the take's motion (depth map) with new characters, world and style. */
   const startRestyle = useCallback(
-    async (o: { castIds: string[]; style: string; scene?: string; model: string; quality: Quality; trim?: Trim }) => {
+    async (o: { castIds: string[]; styleImageId?: string; style: string; scene?: string; model: string; quality: Quality; trim?: Trim }) => {
       if (!clip) return;
       const params: RenderParams = {
         clipId: clip.id,
@@ -425,6 +425,7 @@ export function App() {
         model: o.model,
         quality: o.quality,
         castIds: o.castIds,
+        styleImageId: o.styleImageId,
         // the look comes from the style and the scene, not the original footage
         keepBackground: false,
         background: o.scene,
@@ -519,7 +520,8 @@ export function App() {
     // prepared takes run on Seedance 2.5, H3 or Pika H3 Flex character swap; keep a swap when it is picked
     const seedance = models.find((m) => m.available && m.id.includes("seedance-2-5"));
     const pikaSwap = models.find((m) => m.available && m.id === "pika:h3-flex-swap");
-    if (model === "pika:h3-flex" && pikaSwap) setModel(pikaSwap.id);
+    if (model === "native:base") setModel("native:base-swap");
+    else if (model === "pika:h3-flex" && pikaSwap) setModel(pikaSwap.id);
     else if (seedance && !model.includes("seedance-2-5") && !model.startsWith("h3:") && model !== "pika:h3-flex-swap") setModel(seedance.id);
     if (level === "pro") setMode("recast");
     setClipId(c.id);
@@ -991,7 +993,7 @@ export function App() {
         />
         </div>
       ))}
-      {keep("agent", <AgentPage images={images} models={models} say={say} />)}
+      {keep("agent", <AgentPage clips={clips} images={images} models={models} say={say} />)}
       {keep("library", (
         <LibraryPage
           queue={queue}
@@ -1203,7 +1205,7 @@ export function App() {
           ) : (
             <div className="how">
               {/* opens on the workflow behind what you have picked */}
-              <GraphView name={level === "pro" ? (mode === "recast" ? "backlot_recast" : "backlot_direct") : model.startsWith("h3:") ? "backlot_h3_swap" : model.startsWith("pika:") ? "backlot_pika_h3_ref2va" : "mogfield_seedance_restyle"} />
+              <GraphView name={model.startsWith("native:") && (level === "easy" || mode === "recast") ? "native_h3_ref2va" : level === "pro" ? (mode === "recast" ? "backlot_recast" : "backlot_direct") : model.startsWith("h3:") ? "backlot_h3_swap" : model.startsWith("pika:") ? "backlot_pika_h3_ref2va" : "mogfield_seedance_restyle"} />
             </div>
           )}
         </main>

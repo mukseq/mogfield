@@ -11,7 +11,7 @@ const MAX_CHARACTERS = 4;
 
 /** Seedance 2.0 reads the depth map without the Genjustsu prep that 2.5 needs;
  *  Wan 3.0 and MiniMax H3 take the take itself as their reference video. */
-const RESTYLE_MODELS = /seedance-2-0|^refv:/;
+const RESTYLE_MODELS = /seedance-2-0|^refv:|^native:base$|^pika:h3-flex$/;
 
 const STYLES: { label: string; text: string }[] = [
   { label: "Photoreal", text: "Photoreal live-action cinema: natural skin texture, real materials, filmic grain, soft cinematic lighting." },
@@ -39,7 +39,7 @@ export function RestylePage(p: {
   renders: Render[];
   clips: Clip[];
   say: (m: string) => void;
-  onStart: (o: { castIds: string[]; style: string; scene?: string; model: string; quality: Quality; trim?: Trim }) => Promise<void>;
+  onStart: (o: { castIds: string[]; styleImageId?: string; style: string; scene?: string; model: string; quality: Quality; trim?: Trim }) => Promise<void>;
 }) {
   const options = p.models.filter((m) => m.available && RESTYLE_MODELS.test(m.id));
   const [modelId, setModelId] = useState("");
@@ -48,7 +48,8 @@ export function RestylePage(p: {
   const q: Quality = model?.qualities.includes(quality) ? quality : (model?.qualities[0] ?? "480p");
   const [picked, setPicked] = useState<string[]>([]);
   const [style, setStyle] = useState("");
-  const [styleRef, setStyleRef] = useState<{ url: string; reading: boolean } | null>(null);
+  const localH3 = !!model && /^(native|pika):/.test(model.id);
+  const [styleRef, setStyleRef] = useState<{ url: string; reading: boolean; id?: string } | null>(null);
   const styleBox = useRef<HTMLTextAreaElement>(null);
   const styleFile = useRef<HTMLInputElement>(null);
   const [scene, setScene] = useState("");
@@ -62,7 +63,7 @@ export function RestylePage(p: {
   const seconds = trim.end - trim.start;
   const requestTrim = p.clip && seconds < p.clip.duration - 0.05 ? trim : undefined;
   const cost = p.clip && model ? estimateUsd(model.pricing, { seconds, quality: q, aspect: p.clip.width / p.clip.height, inputVideos: 1 }) : null;
-  const takes = p.renders.filter((r) => r.params.style && !r.params.reshoot).slice(0, 6);
+  const takes = p.renders.filter((r) => (r.params.style || r.params.styleImageId) && !r.params.reshoot).slice(0, 6);
 
   const toggle = (id: string) => setPicked((xs) => (xs.includes(id) ? xs.filter((x) => x !== id) : xs.length >= MAX_CHARACTERS ? xs : [...xs, id]));
 
@@ -83,14 +84,20 @@ export function RestylePage(p: {
     }
   };
 
-  // a style picture is read into words, so it works with every model and stays editable
+  // Native H3 consumes the picture itself as a separate Ref2VA input.
   const readStyle = async (f: File | undefined) => {
-    if (!f || !f.type.startsWith("image/")) return;
+    if (!model || !f || !f.type.startsWith("image/")) return;
     if (styleRef) URL.revokeObjectURL(styleRef.url);
     setStyleRef({ url: URL.createObjectURL(f), reading: true });
     try {
-      const r = await api.describeStyle(f);
-      setStyle(r.style);
+      if (localH3) {
+        const card = await api.cast({ file: f, kind: "place", saved: true });
+        p.onNewImage(card);
+        setStyleRef(x => x && { ...x, id: card.id });
+      } else {
+        const r = await api.describeStyle(f);
+        setStyle(r.style);
+      }
     } catch (e) {
       p.say((e as Error).message);
     } finally {
@@ -102,11 +109,12 @@ export function RestylePage(p: {
     styleBox.current?.focus();
   };
 
+  const styleImageId = localH3 ? styleRef?.id : undefined;
   const start = async () => {
-    if (!p.clip || !model || !style.trim() || busy) return;
+    if (!p.clip || !model || !(style.trim() || styleImageId) || busy) return;
     setBusy(true);
     try {
-      await p.onStart({ castIds: picked, style: style.trim(), scene: scene.trim() || undefined, model: model.id, quality: q, trim: requestTrim });
+      await p.onStart({ castIds: picked, styleImageId, style: style.trim(), scene: scene.trim() || undefined, model: model.id, quality: q, trim: requestTrim });
     } finally {
       setBusy(false);
     }
@@ -118,7 +126,7 @@ export function RestylePage(p: {
         <div>
           <h2>Restyle</h2>
           <p>Keep the motion of your video, change everything else: who is in it, the world around them and the visual style.</p>
-          <OpenInComfy say={p.say} settings={() => ({ tool: "restyle", model: model?.id, quality: q, seconds, characters: picked.length, style, setting: scene, aspect: p.clip && p.clip.width < p.clip.height ? "9:16" : "16:9" })} />
+          <OpenInComfy say={p.say} settings={() => ({ tool: "restyle", model: model?.id, quality: q, seconds, characters: picked.length, styleImage: !!styleImageId, style, setting: scene, aspect: p.clip && p.clip.width < p.clip.height ? "9:16" : "16:9" })} />
         </div>
       </header>
       <div className="cs-grid">
@@ -129,7 +137,7 @@ export function RestylePage(p: {
           ) : (
             <button className="rs-empty" onClick={p.onPickVideo}>Add a video</button>
           )}
-          <small className="cs-hint">Up to {maxSeconds} s. {model?.id.startsWith("refv:") ? `The take goes to ${model.label} as its reference video: the motion and timing carry over, the look is rewritten.` : "Only its depth map goes to the model: the motion and layout carry over, the look does not."}</small>
+          <small className="cs-hint">Up to {maxSeconds} s. {model?.inputMode === "reference-video" ? `The take goes to ${model.label} as its reference video: the motion and timing carry over, the look is rewritten.` : "Only its depth map goes to the model: the motion and layout carry over, the look does not."}</small>
         </section>
 
         <section className="cs-card">
@@ -168,6 +176,17 @@ export function RestylePage(p: {
               <button className={style && !STYLES.some((s) => s.text === style) ? "on" : ""} onClick={ownStyle}>Own style</button>
             </div>
             <textarea ref={styleBox} rows={3} value={style} onChange={(e) => setStyle(e.target.value)} onKeyDown={(e) => e.stopPropagation()} maxLength={600} placeholder="Type your own look, pick a style above, or add a style picture: medium, materials, colors, light, era" />
+            {localH3 && p.images.length > 0 && <label className="rs-field">
+              <span>Style picture from library</span>
+              <select value={styleRef?.id ?? ""} onChange={(e) => {
+                const card = p.images.find(x => x.id === e.target.value);
+                if (styleRef?.url.startsWith("blob:")) URL.revokeObjectURL(styleRef.url);
+                setStyleRef(card ? { id: card.id, url: card.url, reading: false } : null);
+              }}>
+                <option value="">None</option>
+                {p.images.map(img => <option key={img.id} value={img.id}>{img.prompt}</option>)}
+              </select>
+            </label>}
             <div className="rs-style-ref">
               {styleRef ? (
                 <span className="cs-ref">
@@ -175,9 +194,9 @@ export function RestylePage(p: {
                   <button onClick={() => { URL.revokeObjectURL(styleRef.url); setStyleRef(null); }} aria-label="Remove style picture">×</button>
                 </span>
               ) : (
-                <button className="cs-ref add" onClick={() => styleFile.current?.click()} aria-label="Add a style picture">+</button>
+                <button className="cs-ref add" onClick={() => styleFile.current?.click()} disabled={!model} aria-label="Add a style picture">+</button>
               )}
-              <small className="cs-hint">{styleRef?.reading ? "Reading the style of your picture…" : styleRef ? "The look of your picture is written into the box above. Edit it as you like." : "Style picture (optional): a still, a painting or a frame whose look you want. Its look is written into the box."}</small>
+              <small className="cs-hint">{localH3 ? (styleRef?.reading ? "Saving style picture…" : "H3 uses this image as a visual style reference.") : styleRef?.reading ? "Reading the style of your picture…" : styleRef ? "The look of your picture is written into the box above. Edit it as you like." : "Style picture (optional): a still, a painting or a frame whose look you want. Its look is written into the box."}</small>
               <input ref={styleFile} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(e) => { void readStyle(e.target.files?.[0]); e.target.value = ""; }} />
             </div>
           </div>
@@ -201,12 +220,12 @@ export function RestylePage(p: {
                   <button key={x} role="radio" aria-checked={q === x} className={q === x ? "on" : ""} onClick={() => setQuality(x)}>{x}</button>
                 ))}
               </div>
-              <button className="accent rs-go" disabled={!p.clip || !style.trim() || busy || !!styleRef?.reading} onClick={start}>
+              <button className="accent rs-go" disabled={!p.clip || !(style.trim() || styleImageId) || busy || !!styleRef?.reading} onClick={start}>
                 {busy ? "Starting…" : `Restyle${cost !== null ? ` · ${formatUsd(cost)}` : ""}`}
               </button>
             </>
           ) : (
-            <small className="cs-hint">Restyle needs Seedance 2.0, Wan 3.0 or MiniMax H3 on the Comfy API. Add COMFY_API_KEY to app/.env.</small>
+            <small className="cs-hint">Select a connected model in Where it runs. Local MiniMax H3 supports Restyle with your own ComfyUI.</small>
           )}
 
           {takes.length > 0 && (

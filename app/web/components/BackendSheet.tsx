@@ -5,8 +5,10 @@ import { api, type BackendStatus } from "../api";
  *  features that target can run, with the nodes and model files it lacks. */
 export function BackendSheet(p: { initial?: "cloud" | "custom"; onClose: () => void; onChanged: () => void }) {
   const [status, setStatus] = useState<BackendStatus | null>(null);
+  const [active, setActive] = useState<BackendStatus | null>(null);
   const [target, setTarget] = useState<"cloud" | "custom">(p.initial ?? "cloud");
   const [url, setUrl] = useState("");
+  const [downloadChoice, setDownloadChoice] = useState("");
   const [busy, setBusy] = useState<"check" | "save" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -14,6 +16,7 @@ export function BackendSheet(p: { initial?: "cloud" | "custom"; onClose: () => v
     void api
       .backend()
       .then((s) => {
+        setActive(s);
         setStatus(s);
         if (!p.initial) setTarget(s.target);
         setUrl(s.url ?? "");
@@ -27,7 +30,7 @@ export function BackendSheet(p: { initial?: "cloud" | "custom"; onClose: () => v
     try {
       const s = await api.setBackend({ target, url: target === "custom" ? url : undefined, test: !save });
       setStatus(s);
-      if (save) p.onChanged();
+      if (save) { setActive(s); p.onChanged(); }
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -35,7 +38,10 @@ export function BackendSheet(p: { initial?: "cloud" | "custom"; onClose: () => v
     }
   };
 
-  const unsaved = !!status && (status.target !== target || (target === "custom" && (status.url ?? "") !== url.trim().replace(/\/+$/, "")));
+  const unsaved = !!active && (active.target !== target || (target === "custom" && (active.url ?? "") !== url.trim().replace(/\/+$/, "")));
+
+  const missing = status?.features.filter(f => f.missingFiles.length || f.optionalFiles.length) ?? [];
+  const selectedFeature = missing.find(f => f.id === downloadChoice)?.id || (downloadChoice === "all" ? "all" : missing.find(f => f.id === "pika-h3-ref2va")?.id || missing[0]?.id);
 
   return (
     <div className="sheet-backdrop" onClick={p.onClose}>
@@ -43,7 +49,7 @@ export function BackendSheet(p: { initial?: "cloud" | "custom"; onClose: () => v
         <header className="be-head">
           <div>
             <h2>Where it runs</h2>
-            <p>Every feature is a ComfyUI workflow. API runs it on Comfy Cloud; LOCAL runs the exact same workflow on your own ComfyUI. Partner models (Seedance, FLUX 3) use your Comfy API key from app/.env, which is only ever sent to Comfy.</p>
+            <p>LOCAL connects Mogfield to your ComfyUI for image and H3 generation. Hosted image providers and the Director use the credentials for the selected provider.</p>
           </div>
           <button className="ghost" onClick={p.onClose} aria-label="Close">×</button>
         </header>
@@ -55,8 +61,9 @@ export function BackendSheet(p: { initial?: "cloud" | "custom"; onClose: () => v
 
         {target === "custom" && (
           <label className="rs-field">
-            <span>ComfyUI address (behind comfy-api-proxy)</span>
-            <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="http://127.0.0.1:8189 or https://<pod>-8189.proxy.runpod.net" inputMode="url" autoCapitalize="off" spellCheck={false} />
+            <span>ComfyUI backend address</span>
+            <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="http://127.0.0.1:8189" inputMode="url" autoCapitalize="off" spellCheck={false} />
+            <small>For SwarmUI, append /ComfyBackendDirect to your usual SwarmUI address. Check reads its installed nodes and model files.</small>
           </label>
         )}
 
@@ -75,14 +82,21 @@ export function BackendSheet(p: { initial?: "cloud" | "custom"; onClose: () => v
               {unsaved ? " (not in use yet)" : ""}
             </p>
             <p className="be-line">
-              <i className={status.apiKey ? "ok" : "bad"} />
-              {status.apiKey ? "Comfy API key set: Seedance, Character Studio and Re-shoot can run" : "No COMFY_API_KEY in app/.env: Seedance, Character Studio and Re-shoot cannot run"}
+              <i className={status.apiKey ? "ok" : undefined} />
+              {status.apiKey ? "Comfy partner credentials configured" : "Comfy partner models require COMFY_API_KEY. Local workflows and direct providers use their own settings."}
             </p>
             {/* every missing file in one go, from Hugging Face; only for the ComfyUI in use (the script is made from its check) */}
-            {status.connected && !unsaved && status.target === "custom" && status.features.some((f) => f.missingFiles.length || f.optionalFiles.length) && (
+            {status.connected && !unsaved && status.target === "custom" && selectedFeature && (
               <div className="be-download">
-                <a className="btn accent" href="/api/backend/models.sh" download="mogfield-models.sh">Download models</a>
-                <small>One script for every missing file: Pika H3 Flex, character swap, Genjutsu, Re-shoot and the director. Run <code>bash mogfield-models.sh</code> in your ComfyUI folder; SAM 3 also needs <code>HF_TOKEN</code>.</small>
+                <label className="rs-field">
+                  <span>Optional model downloads</span>
+                  <select value={selectedFeature} onChange={e => setDownloadChoice(e.target.value)}>
+                    {missing.map(f => <option key={f.id} value={f.id}>{f.label}</option>)}
+                    <option value="all">All listed features</option>
+                  </select>
+                </label>
+                <a className="btn accent" href={selectedFeature === "all" ? "/api/backend/models.sh" : "/api/backend/models.sh?features=" + encodeURIComponent(selectedFeature)} download="mogfield-models.sh">Download script</a>
+                <small>The script lists the missing files for your selection. For shared SwarmUI model folders, use the listed files and their corresponding loader paths on that backend.</small>
               </div>
             )}
             {status.features.length > 0 && (

@@ -69,6 +69,7 @@ export interface PipelineInput {
   reshootView?: ReshootView;
   /** Visual style for the whole shot. */
   style?: string;
+  styleImagePath?: string;
   outPath: string;
 }
 
@@ -93,6 +94,7 @@ export async function runRecast(i: PipelineInput, hooks: PipelineHooks) {
     throw new Error(`${option.label} makes up to ${option.maxSeconds} s. Trim your video to ${option.maxSeconds} s or less.`);
   if (target.provider.id === "h3") return runH3Swap(i, target, hooks);
   // Pika H3 Flex takes the take as <Video 1>: swap like H3, or restyle / re-shoot like the reference-video models
+  if (target.provider.id === "native") return target.model === "base-swap" ? runH3Swap(i, target, hooks) : runRefVideo(i, target, hooks);
   if (target.provider.id === "pika") return target.model === "h3-flex-swap" ? runH3Swap(i, target, hooks) : runRefVideo(i, target, hooks);
   if (target.provider.id === "refv") return runRefVideo(i, target, hooks);
   const textOnlyLtx = target.provider.id === "comfy" && target.model.startsWith("ltx/ltx-2-5-");
@@ -257,8 +259,8 @@ async function runH3Swap(i: PipelineInput, target: NonNullable<ReturnType<typeof
 
 /** The take itself as @Video1 for Wan 3.0 / MiniMax H3 reference to video:
  *  a character swap, a restyle (in words, or after @Image1) or a re-shoot. */
-export function buildRefVideoPrompt(o: { characters: number; restyle?: boolean; reshoot?: ReshootAngle; reshootView?: ReshootView; style?: string; setting?: string; direction?: string; keepScene?: boolean }): string {
-  const extra = [o.style && `Visual style: ${o.style}`, o.setting && `Setting: ${o.setting}`, o.direction && `Direction: ${o.direction}`]
+export function buildRefVideoPrompt(o: { characters: number; restyle?: boolean; reshoot?: ReshootAngle; reshootView?: ReshootView; style?: string; styleImage?: boolean; setting?: string; direction?: string; keepScene?: boolean }): string {
+  const extra = [o.styleImage && "Use the palette, lighting, textures and visual style of @Image" + (o.characters ? "2" : "1"), o.style && `Visual style: ${o.style}`, o.setting && `Setting: ${o.setting}`, o.direction && `Direction: ${o.direction}`]
     .filter(Boolean)
     .map((x) => String(x).trim().replace(/([^.!?])$/, "$1."))
     .join(" ");
@@ -275,7 +277,7 @@ export function buildRefVideoPrompt(o: { characters: number; restyle?: boolean; 
 }
 
 async function runRefVideo(i: PipelineInput, target: NonNullable<ReturnType<typeof providerFor>>, hooks: PipelineHooks) {
-  if (!i.characters.length && !i.reshoot && !i.style) throw new Error(i.restyle ? "Add a picture to restyle after." : "Add a character: the character swap needs a picture of who to put in the video.");
+  if (!i.characters.length && !i.reshoot && !i.style && !i.styleImagePath) throw new Error(i.restyle ? "Add a picture to restyle after." : "Add a character: the character swap needs a picture of who to put in the video.");
   // one picture goes in as-is; several share one sheet, left to right
   let sheetPath: string | null = null;
   if (i.characters.length > 1 && !i.restyle) {
@@ -290,6 +292,7 @@ async function runRefVideo(i: PipelineInput, target: NonNullable<ReturnType<type
     reshoot: i.reshoot,
     reshootView: i.reshootView,
     style: i.style,
+    styleImage: !!i.styleImagePath,
     setting: i.keepBackground ? undefined : i.background,
     keepScene: i.keepBackground,
     direction: i.scene?.replace(/@image(\d+)/gi, (_m, n) => `@Image${n}`).replace(/@video\d*/gi, "@Video1"),
@@ -301,6 +304,7 @@ async function runRefVideo(i: PipelineInput, target: NonNullable<ReturnType<type
       depthPath: "",
       sheetPath,
       characterPath: sheetPath ? undefined : i.characters[0]?.path,
+      styleImagePath: i.styleImagePath,
       prompt,
       negative: "",
       quality: i.quality,

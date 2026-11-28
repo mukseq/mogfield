@@ -47,7 +47,7 @@ export function h3Frames(seconds: number) {
 
 /** Output size near the quality's pixel budget, on the source aspect, in multiples of 32. */
 export function h3Size(aspect: number, quality: string) {
-  const megapixels = quality === "480p" ? 0.4 : 0.98;
+  const megapixels = quality === "360p" ? 0.21 : quality === "480p" ? 0.4 : 0.98;
   const height = Math.sqrt((megapixels * 1_000_000) / aspect);
   const round = (v: number) => Math.max(256, Math.round(v / 32) * 32);
   return { width: round(height * aspect), height: round(height) };

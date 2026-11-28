@@ -140,6 +140,9 @@ const LTX_PRO_SECONDS = [2, 3, 4, 5, 6, 8, 10] as const;
  * Prices follow the nodes' own price formulas on Comfy (no input video billed).
  */
 const FRAME_MODEL_LIST = {
+  "native-h3": { label: "MiniMax H3 · Native", node: "MiniMaxH3ImageToVideo", qualities: ["360p", "480p", "768p"], min: 1, max: 15, needsStart: false, text: true },
+  "dmd-h3": { label: "H3 · DMD Turbo 8-step", node: "MiniMaxH3ImageToVideo", qualities: ["360p", "480p", "768p"], min: 1, max: 15, needsStart: false, text: true },
+  "lightx2v-h3": { label: "H3 · LightX2V Turbo", node: "MiniMaxH3ImageToVideo", qualities: ["480p", "768p"], min: 1, max: 15, needsStart: false, text: true },
   "pika-h3": { label: "Pika H3 Flex", node: "Pika H3 Flex", qualities: ["480p", "768p"], min: 5, max: 15, needsStart: false, text: true },
   "seedance-2-5": { label: "Seedance 2.5", node: "Seedance 2.5", qualities: ["480p", "720p", "1080p"], min: 4, max: 30, needsStart: false },
   "seedance-2-0": { label: "Seedance 2.0", node: "Seedance 2.0", qualities: ["480p", "720p", "1080p"], min: 4, max: 15, needsStart: false },
@@ -153,6 +156,10 @@ const FRAME_MODEL_LIST = {
 } as const;
 export const FRAME_MODELS: Record<keyof typeof FRAME_MODEL_LIST, FrameModelSpec> = FRAME_MODEL_LIST;
 export type FrameModel = keyof typeof FRAME_MODELS;
+
+export function isLocalH3(model: string): boolean {
+  return ["native-h3", "pika-h3", "dmd-h3", "lightx2v-h3"].includes(model);
+}
 
 /** The lengths a frame model can make, in whole seconds. */
 export function frameLengths(model: FrameModel): number[] {
@@ -168,7 +175,7 @@ export function snapSeconds(model: FrameModel, seconds: number): number {
 export function frameModelUsd(model: FrameModel, quality: string, seconds: number): number {
   const d = seconds;
   // open weights in a ComfyUI workflow: no partner-node price (Comfy Cloud bills its GPU time)
-  if (model === "pika-h3") return 0;
+  if (isLocalH3(model)) return 0;
   if (model === "seedance-2-5") {
     const perFrame = quality === "480p" ? 400.3125 : quality === "1080p" ? 2025 : 900;
     return (Math.floor(perFrame * (24 * d + 1)) / 1000) * (quality === "1080p" ? 0.016731 : 0.015301);
@@ -237,6 +244,7 @@ export interface RenderParams {
   halation: number;
   aspect: Aspect;
   castId?: string; // recast: reference image
+  styleImageId?: string; // independent Ref2VA style image
   castIds?: string[]; // recast pipeline: character references, in order
   model?: string; // recast pipeline: "<provider>:<model>" from /api/models
   quality?: "480p" | "720p" | "768p" | "1080p" | "2K";
@@ -340,6 +348,8 @@ export interface JobStep {
 }
 
 export interface CastCard {
+  assetType?: "prop" | "character" | "location" | "keyframe";
+  imageModel?: string;
   id: string;
   kind: "character" | "place";
   prompt: string; // display name / description
@@ -468,6 +478,11 @@ export const H3_DEFAULT_LORA = "akatz-swap-v1.5";
 export const AGENT_FRAME_USD = 0.06;
 
 export interface AgentShot {
+  videoMode?: "fl2va" | "ref2va";
+  referenceIds?: string[];
+  frameAssetId?: string;
+  endAssetId?: string;
+  refClipId?: string;
   id: string;
   title: string;
   /** shot size: EWS, WS, MWS, MS, MCU, CU, ECU, insert */
@@ -508,6 +523,15 @@ export interface AgentBoard {
   shots: AgentShot[];
 }
 
+export function agentFrameRefs(board: AgentBoard, shot: AgentShot): string[] {
+  const cast = shot.cast.length ? shot.cast : board.characters.flatMap(c => c.castId ? [c.castId] : []);
+  return (shot.referenceIds ?? cast).slice(0, 10);
+}
+
+export function supportsReferenceCount(model: { minRefs?: number; maxRefs: number }, count: number): boolean {
+  return count >= (model.minRefs ?? 0) && count <= model.maxRefs;
+}
+
 export type AgentStage = "brief" | "board" | "frames" | "shots" | "film";
 
 export interface AgentMessage {
@@ -519,6 +543,7 @@ export interface AgentMessage {
 
 /** A director project's own workflow: what every storyboard in it starts from. */
 export interface AgentSettings {
+  imageModel?: string;
   model: FrameModel;
   quality: string;
   aspect: T2vAspect;

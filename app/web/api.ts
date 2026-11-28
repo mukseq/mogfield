@@ -12,17 +12,14 @@ export type AgentView = Omit<AgentProject, "board"> & {
   quote: { frames: number; shots: number };
   director: string;
 };
-/** The local director: model and quantization choices, the start command and what the server has loaded. */
+export type DirectorProvider = "local" | "openai" | "grok";
 export type DirectorStatus = {
-  local: boolean;
-  url: string;
-  running: boolean;
-  models: { repo: string; label: string; note: string; quant: string; uncensored?: boolean; quants: { quant: string; gb: number }[] }[];
-  choice: { repo: string; quant: string };
-  command: string;
+  choice: { provider: DirectorProvider; model: string };
+  defaults: Record<DirectorProvider, string>;
+  available: Record<DirectorProvider, boolean>;
+  installed: string[];
   label: string;
-  loaded?: string[];
-  cloud: string;
+  localUrl: string;
 };
 const agentPost = (url: string, body: unknown) =>
   fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => j<AgentView>(r));
@@ -92,6 +89,8 @@ export type { CatalogModel } from "../server/providers/catalog";
 import type { CatalogModel } from "../server/providers/catalog";
 import type { ModelOption } from "../server/providers/types";
 
+export interface StudioImageModel { id: string; label: string; maxRefs: number; minRefs?: number; fixedSize?: boolean; available: boolean; credential?: string; reason?: string }
+
 export interface Health {
   engine: "comfy" | "preview";
   target: string | null;
@@ -132,7 +131,7 @@ export const api = {
     fetch(`/api/renders/${renderId}/ab`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ overlay }) }).then((r) => j<{ url: string }>(r)),
   /** Text to video takes, newest first. */
   t2vTakes: () => fetch("/api/t2v").then((r) => j<T2vTake[]>(r)),
-  frames: (body: { prompt: string; startId?: string; endId?: string; refIds?: string[]; model: FrameModel; quality: string; seconds: number; aspect: T2vAspect; audio: boolean }) =>
+  frames: (body: { prompt: string; startId?: string; endId?: string; refIds?: string[]; refVideoId?: string; model: FrameModel; quality: string; seconds: number; aspect: T2vAspect; audio: boolean }) =>
     fetch("/api/frames", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => j<T2vTake>(r)),
   extend: (body: { clipId?: string; takeId?: string; from: number; prompt: string; model: FrameModel; quality: string; seconds: number; audio: boolean }) =>
     fetch("/api/extend", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => j<T2vTake>(r)),
@@ -142,7 +141,9 @@ export const api = {
   credits: (fresh = false) => fetch(`/api/credits${fresh ? "?fresh" : ""}`).then((r) => j<{ available: number; prepaid: number; pending: number; cloud: number; currency: string }>(r)),
   /** Every Comfy API model that makes a video (or a picture) from a prompt. */
   catalog: (output: "video" | "image") => fetch(`/api/catalog?output=${output}`).then((r) => j<{ ready: boolean; models: CatalogModel[] }>(r)),
-  image: (body: { prompt: string; model: string; imageIds: string[]; aspect: T2vAspect }) =>
+  studioImageModels: (signal?: AbortSignal) =>
+    fetch("/api/studio/image-models", { signal }).then(r => j<{ models: StudioImageModel[]; localError?: string }>(r)),
+  image: (body: { prompt: string; model: string; imageIds: string[]; aspect: T2vAspect; assetType?: "prop" | "character" | "location" | "keyframe"; assetName?: string }) =>
     fetch("/api/image", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => j<CastCard>(r)),
   describeStyle(file: File) {
     const fd = new FormData();
@@ -152,7 +153,7 @@ export const api = {
   /** Agent mode (experimental): projects with a director, a storyboard and approvals. */
   agentList: () => fetch("/api/agent").then((r) => j<AgentSummary[]>(r)),
   directorGet: () => fetch("/api/agent/director").then((r) => j<DirectorStatus>(r)),
-  directorSet: (repo: string, quant: string) => agentPost("/api/agent/director", { repo, quant }) as unknown as Promise<{ command: string; label: string }>,
+  directorSet: (provider: DirectorProvider, model: string) => agentPost("/api/agent/director", { provider, model }) as unknown as Promise<{ label: string }>,
   agentNew: (body: { title?: string; castIds?: string[] } & Partial<AgentSettings> = {}) => agentPost("/api/agent", body),
   agentUpdate: (id: string, patch: { title?: string; castIds?: string[]; settings?: Partial<AgentSettings> }) =>
     fetch(`/api/agent/${id}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) }).then((r) => j<AgentView>(r)),
@@ -187,25 +188,27 @@ export const api = {
     fd.append("file", file);
     return postForm<Clip>("/api/clips", fd, onProgress);
   },
-  makeCharacter(input: { file: File; name?: string; size: "1K" | "2K" }, onProgress?: (p: number) => void) {
+  makeCharacter(input: { model?: string; file: File; name?: string; size: "1K" | "2K" }, onProgress?: (p: number) => void) {
     const fd = new FormData();
     fd.append("file", input.file);
     fd.append("size", input.size);
+    if (input.model) fd.append("model", input.model);
     if (input.name) fd.append("name", input.name);
     return postForm<CastCard>("/api/characters", fd, onProgress);
   },
   /** Character studio: the photo (new file or earlier picture) with elements added. */
-  studioPicture(input: { file?: File; baseId?: string; name: string; elements: string[]; note: string; refs: File[] }, onProgress?: (p: number) => void) {
+  studioPicture(input: { model?: string; file?: File; baseId?: string; name: string; elements: string[]; note: string; refs: File[] }, onProgress?: (p: number) => void) {
     const fd = new FormData();
     if (input.file) fd.append("file", input.file);
     if (input.baseId) fd.append("baseId", input.baseId);
+    if (input.model) fd.append("model", input.model);
     fd.append("name", input.name);
     fd.append("elements", JSON.stringify(input.elements));
     fd.append("note", input.note);
     for (const r of input.refs) fd.append("ref", r);
     return postForm<{ base: CastCard; picture: CastCard }>("/api/studio/picture", fd, onProgress);
   },
-  studioBoard: (input: { pictureId: string; name: string; size: "1K" | "2K" }) =>
+  studioBoard: (input: { model?: string; pictureId: string; name: string; size: "1K" | "2K" }) =>
     fetch("/api/studio/board", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) }).then((r) => j<CastCard>(r)),
   cast(input: { prompt?: string; file?: File; kind: CastCard["kind"]; saved?: boolean }, onProgress?: (p: number) => void) {
     const fd = new FormData();

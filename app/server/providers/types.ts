@@ -48,6 +48,7 @@ export interface GenerateJob {
   lora?: string;
   /** The character image itself (H3 swap uses it directly when there is one character). */
   characterPath?: string;
+  styleImagePath?: string;
   seed?: number;
   /** false: send a silent video, no audio reference. */
   sendAudio?: boolean;

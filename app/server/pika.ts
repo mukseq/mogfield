@@ -10,6 +10,7 @@
 // with the model files listed in workflows/README.md installed there.
 // H3 always makes sound with the picture.
 
+import { H3_ADAPTERS, type H3AdapterModel } from "./h3Adapters.js";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { findByTitle, workflowPath } from "./engines/comfy.js";
@@ -21,6 +22,9 @@ type Node = { class_type: string; inputs: Record<string, unknown>; _meta: { titl
 export const PIKA_MAX_REFS = 9;
 
 export function pikaGraph(i: {
+  native?: boolean;
+  adapter?: H3AdapterModel;
+  characterLoraFile?: string;
   prompt: string;
   seconds: number;
   /** width / height */
@@ -34,6 +38,7 @@ export function pikaGraph(i: {
   /** the take as <Video 1>, already fitted to the size and length (fitTake); its sound goes in too */
   refVideo?: { path: string; audio: boolean };
 }): { graph: Record<string, Node>; outId: string; files: { id: string; field: string; path: string }[] } {
+  if ((i.native || i.adapter) && i.startFrame && (i.refs?.length || i.refVideo)) throw new Error("Choose endpoint frames or references for native H3");
   const refs = i.startFrame ? [] : (i.refs ?? []).slice(0, PIKA_MAX_REFS);
   const refVideo = i.startFrame ? undefined : i.refVideo;
   const kind = i.startFrame ? "fl2va" : refs.length || refVideo ? "ref2va" : "t2v";
@@ -44,6 +49,33 @@ export function pikaGraph(i: {
     if (!id) throw new Error(`workflows/${name}.json is missing the node titled ${title}`);
     return id;
   };
+  if (i.adapter === "dmd-h3" || i.adapter === "lightx2v-h3") {
+    const dmd = i.adapter === "dmd-h3";
+    const mode = kind === "ref2va" ? "ref2va" : "fl2va";
+    const lora = one("BL:lora");
+    graph[lora].inputs.lora_name = H3_ADAPTERS[i.adapter][mode];
+    const shift = String(Math.max(...Object.keys(graph).map(Number)) + 1);
+    graph[shift] = { class_type: "MiniMaxH3SigmaShift", inputs: { model: [lora, 0], shift_video: 12, shift_audio: dmd ? 4 : 3 }, _meta: { title: "H3 Turbo shift" } };
+    graph[one("Basic Guider")].inputs.model = [shift, 0];
+    graph[one("ManualSigmas")] = {
+      class_type: "BasicScheduler",
+      inputs: { model: [dmd ? shift : one("BL:unet"), 0], scheduler: dmd ? "beta" : "simple", steps: dmd || mode === "fl2va" ? 8 : 4, denoise: 1 },
+      _meta: { title: "H3 Turbo schedule" },
+    };
+    graph[one("KSamplerSelect")].inputs.sampler_name = "euler";
+    graph[one("BL:output")].inputs.filename_prefix = 'mogfield/' + i.adapter + '_' + kind;
+  } else if (i.native) {
+    // Base H3 uses the native sampler and schedule. Pika's adapter uses LCM.
+    const lora = one("BL:lora");
+    if (i.characterLoraFile) graph[lora].inputs.lora_name = i.characterLoraFile;
+    const model = [i.characterLoraFile ? lora : one("BL:unet"), 0];
+    const scheduler = one("ManualSigmas");
+    graph[scheduler] = { class_type: "BasicScheduler", inputs: { model, scheduler: "simple", steps: 20, denoise: 1 }, _meta: { title: "H3 base schedule" } };
+    graph[one("Basic Guider")].inputs.model = model;
+    graph[one("KSamplerSelect")].inputs.sampler_name = "res_multistep";
+    graph[one("BL:output")].inputs.filename_prefix = `mogfield/native_h3_${kind}`;
+    if (!i.characterLoraFile) delete graph[lora];
+  }
   const files: { id: string; field: string; path: string }[] = [];
   const h3 = graph[one("BL:h3")].inputs;
   Object.assign(h3, { prompt: i.prompt, length: h3Frames(Math.min(15, i.seconds)), ...h3Size(i.aspect, i.quality) });
