@@ -5,8 +5,8 @@ type Lora = NonNullable<ModelOption["loras"]>[number];
 function Missing({ l }: { l: Lora }) {
   return (
     <small className="lora-missing">
-      Not on your Comfy Cloud yet: Model Library → Import →{" "}
-      <a href={l.url} target="_blank" rel="noreferrer">copy its link</a>
+      Install this adapter on the selected backend. {" "}
+      <a href={l.url} target="_blank" rel="noreferrer">Model download</a>
     </small>
   );
 }
@@ -42,7 +42,7 @@ export function LoraPicker(p: { loras: Lora[]; lora: string; setLora: (id: strin
 
 /** Easy: character swap LoRA on (the first swap LoRA) or off (base H3). */
 export function LoraToggle(p: { loras: Lora[]; lora: string; setLora: (id: string) => void }) {
-  const swap = p.loras.find((l) => l.id !== "none");
+  const swap = p.loras.find((l) => l.id !== "none" && l.installed) ?? p.loras.find((l) => l.id !== "none");
   if (!swap) return null;
   const on = p.lora !== "none";
   const picked = p.loras.find((l) => l.id === p.lora);

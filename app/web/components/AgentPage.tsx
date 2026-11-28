@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { FRAME_MODELS, T2V_ASPECTS, type AgentSettings, type AgentStage, type CastCard, type FrameModel, type T2vAspect } from "../../server/shared";
-import { api, type AgentShotView, type AgentSummary, type AgentView, type DirectorStatus } from "../api";
+import { FRAME_MODELS, T2V_ASPECTS, isLocalH3, agentFrameRefs, supportsReferenceCount, type AgentSettings, type AgentStage, type CastCard, type Clip, type FrameModel, type T2vAspect } from "../../server/shared";
+import { api, type AgentShotView, type AgentSummary, type AgentView, type BackendStatus, type StudioImageModel, type DirectorProvider, type DirectorStatus } from "../api";
 import { saveToPhotos } from "../save";
 
 const STAGES: { id: AgentStage; label: string }[] = [
@@ -19,9 +19,10 @@ const STARTERS = [
 
 const usd = (n: number) => `$${n < 1 ? n.toFixed(2) : n.toFixed(2)}`;
 const KEY = "mogfield.agent.project";
+const H3_MODELS = (Object.keys(FRAME_MODELS) as FrameModel[]).filter(isLocalH3);
 
 /** Agent mode (experimental): talk to a director, approve the storyboard, the frames and the shots. */
-export function AgentPage(p: { images: CastCard[]; models: { id: string; available: boolean }[]; say: (m: string) => void }) {
+export function AgentPage(p: { images: CastCard[]; clips?: Clip[]; models: { id: string; available: boolean }[]; say: (m: string) => void }) {
   const [list, setList] = useState<AgentSummary[]>([]);
   const [id, setId] = useState<string | null>(() => {
     try {
@@ -34,17 +35,50 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
   const [proj, setProj] = useState<AgentView | null>(null);
   const [text, setText] = useState("");
   const [cast, setCast] = useState<string[]>([]);
+  const [imageModels, setImageModels] = useState<StudioImageModel[]>([]);
+  useEffect(() => {
+    const abort = new AbortController();
+    void api.studioImageModels(abort.signal).then(d => setImageModels(d.models)).catch(() => {});
+    return () => abort.abort();
+  }, [p.models]);
   const [castOpen, setCastOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const log = useRef<HTMLDivElement>(null);
   const upload = useRef<HTMLInputElement>(null);
   // a new project: its name and workflow, before the first message
-  const local = p.models.some((m) => m.id.startsWith("pika:") && m.available);
-  const fresh = (): AgentSettings => ({ model: local ? "pika-h3" : "seedance-2-0-fast", quality: "480p", aspect: "9:16", audio: true });
+  const [backend, setBackend] = useState<BackendStatus | null>(null);
+  useEffect(() => {
+    let live = true;
+    void api.backend().then(b => { if (live) setBackend(b); }).catch(() => {});
+    return () => { live = false; };
+  }, [p.models]);
+  const canShoot = (model: FrameModel, mode: "fl2va" | "ref2va") => {
+    if (!isLocalH3(model) || !backend) return true;
+    if (!backend.connected || backend.target !== "custom") return false;
+    const id = model === "native-h3" ? model : `${model}-${mode}`;
+    return backend.features.some(f => f.id === id && f.ok);
+  };
+  const fresh = (): AgentSettings => backend?.target === "cloud"
+    ? {model:"seedance-2-0", quality:"720p", aspect:"9:16", audio:true}
+    : {model:"native-h3", quality:"480p", aspect:"9:16", audio:true};
   const [draft, setDraft] = useState<{ title: string } & AgentSettings>(() => ({ title: "", ...fresh() }));
   const [renaming, setRenaming] = useState<string | null>(null);
+  useEffect(() => {
+    if (backend?.target === "cloud") setDraft(d => isLocalH3(d.model) ? {...d, model:"seedance-2-0", quality:"720p"} : d);
+  }, [backend?.target]);
+  const activeProject = useRef(id);
+  const version = useRef(0);
+  const apply = useCallback((project: AgentView) => {
+    if (activeProject.current !== project.id) return;
+    version.current++;
+    setProj(project);
+  }, []);
 
   const open = useCallback((x: string | null) => {
+    activeProject.current = x;
+    version.current++;
+    setProj(null);
+    setRenaming(null);
     setId(x);
     // nothing carries over from another project: its cast stays with it
     if (!x) {
@@ -64,16 +98,16 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
   }, [proj?.title, proj?.stage]);
 
   useEffect(() => {
-    if (!id) return setProj(null);
-    void api
-      .agentGet(id)
-      .then((x) => {
-        setProj(x);
-        setCast(x.castIds);
-        setRenaming(null);
-      })
-      .catch(() => open(null));
-  }, [id, open]);
+    if (!id) return;
+    let live = true;
+    const at = version.current;
+    void api.agentGet(id).then(x => {
+      if (!live || at !== version.current) return;
+      apply(x);
+      setCast(x.castIds);
+    }).catch(() => { if (live && at === version.current) open(null); });
+    return () => { live = false; };
+  }, [id, open, apply]);
 
   // keep the project fresh while something is working on it
   const working =
@@ -83,10 +117,21 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
       !!proj.board?.shots.some((s) => s.frame?.status === "running" || s.take?.status === "running" || s.take?.status === "queued") ||
       (proj.stage === "shots" && !proj.film));
   useEffect(() => {
-    if (!working || !id) return;
-    const t = setInterval(() => void api.agentGet(id).then(setProj).catch(() => {}), 2500);
-    return () => clearInterval(t);
-  }, [working, id]);
+    if (!working || !id || busy) return;
+    let live = true;
+    let pending = false;
+    const t = setInterval(async () => {
+      if (pending) return;
+      const at = version.current;
+      pending = true;
+      try {
+        const project = await api.agentGet(id);
+        if (live && at === version.current) apply(project);
+      } catch { /* Retry on the next poll. */ }
+      finally { pending = false; }
+    }, 2500);
+    return () => { live = false; clearInterval(t); };
+  }, [working, busy, id, apply]);
 
   useEffect(() => {
     log.current?.scrollTo({ top: log.current.scrollHeight, behavior: "smooth" });
@@ -95,7 +140,7 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
   const act = async (fn: () => Promise<AgentView>) => {
     setBusy(true);
     try {
-      setProj(await fn());
+      apply(await fn());
     } catch (e) {
       p.say((e as Error).message);
     } finally {
@@ -106,7 +151,7 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
   /** The project's cast, saved with it as soon as it changes. */
   const setProjectCast = async (next: string[]) => {
     setCast(next);
-    if (proj) await api.agentUpdate(proj.id, { castIds: next }).then(setProj).catch((e: Error) => p.say(e.message));
+    if (proj) await api.agentUpdate(proj.id, { castIds: next }).then(apply).catch((e: Error) => p.say(e.message));
   };
   const addPicture = async (f: File) => {
     try {
@@ -128,7 +173,7 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
     try {
       const pr = await api.agentNew({ ...draft, title: draft.title.trim() || undefined, castIds: cast });
       open(pr.id);
-      setProj(pr);
+      apply(pr);
       setExtra([]);
       setDraft({ title: "", ...fresh() });
       return pr;
@@ -161,10 +206,12 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
       const pr = proj ?? (await api.agentNew({ ...draft, title: draft.title.trim() || undefined, castIds: cast }));
       if (!proj) {
         open(pr.id);
+        apply(pr);
         setExtra([]);
+        setDraft({title:"", ...fresh()});
       }
+      apply(await api.agentSay(pr.id, msg, cast));
       setText("");
-      setProj(await api.agentSay(pr.id, msg, cast));
     } catch (e) {
       p.say((e as Error).message);
     } finally {
@@ -174,12 +221,19 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
 
   const b = proj?.board;
   const shots = b?.shots ?? [];
-  const drawn = shots.filter((s) => s.frame?.status === "succeeded").length;
+  const drawn = shots.filter((s) => s.videoMode === "ref2va" || s.frame?.status === "succeeded").length;
   const drawing = shots.some((s) => s.frame?.status === "running");
   const filmed = shots.filter((s) => s.take?.status === "succeeded").length;
   const stageAt = STAGES.findIndex((s) => s.id === (proj?.stage ?? "brief"));
   const pics = p.images.slice(0, 24).filter((i) => !cast.includes(i.id));
   const settings: AgentSettings = proj?.settings ?? draft;
+  const pendingRefs = b ? shots.filter(s => s.videoMode !== "ref2va" && s.frame?.status !== "succeeded").map(s => agentFrameRefs(b, s).length) : [];
+  const fitsShots = (m: StudioImageModel) => m.available && pendingRefs.every(n => supportsReferenceCount(m, n));
+  const selectedImage = imageModels.find(m => m.id === settings.imageModel);
+  const canDraw = !pendingRefs.length || (settings.imageModel
+    ? Boolean(selectedImage && fitsShots(selectedImage))
+    : pendingRefs.every(n => imageModels.some(m => m.id.startsWith("local:") && m.available && supportsReferenceCount(m, n))));
+  const needsAdapter = shots.some(shot => !canShoot(settings.model, shot.videoMode ?? "fl2va"));
   const setSettings = (patch: Partial<AgentSettings>) => {
     const model = patch.model ?? settings.model;
     const qs = FRAME_MODELS[model].qualities;
@@ -197,7 +251,7 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
           {renaming !== null ? (
             <input className="ag-rename" autoFocus value={renaming} maxLength={80} aria-label="Project name" onChange={(e) => setRenaming(e.target.value)} onBlur={() => void rename()} onKeyDown={(e) => { if (e.key === "Enter") void rename(); if (e.key === "Escape") setRenaming(null); }} />
           ) : (
-            <select value={id ?? ""} onChange={(e) => open(e.target.value || null)} aria-label="Project">
+            <select value={id ?? ""} disabled={busy} onChange={(e) => open(e.target.value || null)} aria-label="Project">
               <option value="">＋ New project</option>
               {list.map((x) => (
                 <option key={x.id} value={x.id}>{x.title}{x.cast ? ` · ${x.cast} cast` : ""}</option>
@@ -214,7 +268,7 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
           <span className="ag-badge" title="Agent mode is new: expect rough edges">Experimental</span>
         </div>
 
-        {local && <DirectorPicker say={p.say} />}
+        <DirectorPicker say={p.say} />
 
         {!proj && (
           <div className="ag-new">
@@ -228,13 +282,24 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
         )}
         <div className="ag-settings ag-project-settings" aria-label="Project workflow">
           <label>
-            <span>Model</span>
+            <span>Video model</span>
             <select value={settings.model} onChange={(e) => setSettings({ model: e.target.value as FrameModel })}>
-              {(Object.keys(FRAME_MODELS) as FrameModel[]).map((m) => (
-                <option key={m} value={m} disabled={m === "pika-h3" && !local}>{FRAME_MODELS[m].label}{m === "pika-h3" && !local ? " (LOCAL only)" : ""}</option>
-              ))}
+              {Array.from(new Set([...(backend?.target === "cloud" ? (Object.keys(FRAME_MODELS) as FrameModel[]).filter(m => !isLocalH3(m)) : H3_MODELS), settings.model])).map(m => {
+                const fl = canShoot(m, "fl2va"), ref = canShoot(m, "ref2va");
+                const detail = !fl && !ref ? " · unavailable" : !fl ? " · Ref2VA only" : !ref ? " · FL2VA only" : "";
+                return <option key={m} value={m} disabled={!fl && !ref}>{FRAME_MODELS[m].label}{detail}</option>;
+              })}
             </select>
           </label>
+          <label>
+            <span>Keyframe model</span>
+            <select value={settings.imageModel ?? ""} onChange={e => setSettings({imageModel:e.target.value})}>
+              <option value="">Auto (local)</option>
+              {imageModels.map(m => <option key={m.id} value={m.id} disabled={!fitsShots(m)}>{m.label}{!m.available ? " · unavailable" : !fitsShots(m) ? " · incompatible shot references" : ""}</option>)}
+            </select>
+          </label>
+          {!canDraw && <small className="vp-warn">Choose a keyframe model that supports the reference count of every shot to be drawn, or select opening frames from your library.</small>}
+          {settings.imageModel && !settings.imageModel.startsWith("local:") && <small className="vp-hint">Drawing sends shot prompts and selected reference images to {imageModels.find(m => m.id === settings.imageModel)?.label ?? settings.imageModel}.</small>}
           <label>
             <span>Quality</span>
             <select value={settings.quality} onChange={(e) => setSettings({ quality: e.target.value })}>
@@ -258,7 +323,7 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
           {!proj?.messages.length && (
             <div className="vp-hero ag-hero">
               <b>Direct a film by talking</b>
-              <span>Say what you want to make. The director answers in film language, writes a storyboard and asks you to approve it, then the key frames, then the filming. Nothing costs anything until you approve it.</span>
+              <span>Say what you want to make. The director answers in film language, writes a storyboard and asks you to approve it, then the key frames, then the filming. Hosted Director requests are billed by your provider.</span>
               <div className="ag-starters">
                 {STARTERS.map((s) => (
                   <button key={s} onClick={() => setText(s)}>{s}</button>
@@ -368,6 +433,9 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
             <div className={`ag-shots r${b.aspect.replace(":", "x")}`}>
               {shots.map((s, i) => (
                 <ShotCard key={s.id} n={i + 1} shot={s} aspect={T2V_ASPECTS[b.aspect]} busy={busy}
+                  assets={Array.from(new Map(castCards.map(x => [x.id,x])).values())} clips={p.clips ?? []}
+                  canFl={canShoot(b.model,"fl2va")} canRef={canShoot(b.model,"ref2va")}
+                  onInputs={patch => void act(() => api.agentBoard(proj!.id,{shot:{ id:s.id,...patch }}))}
                   onRedraw={() => void act(() => api.agentFrames(proj!.id, [s.id]))}
                   onApprove={(v) => void act(() => api.agentApprove(proj!.id, s.id, v))}
                   onRetake={() => void act(() => api.agentFilm(proj!.id, [s.id]))}
@@ -382,24 +450,25 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
           <div className="ag-gate">
             {proj!.stage === "board" && (
               <>
-                <span>Happy with the storyboard? Next: a key frame for each shot, using your cast.</span>
-                <button className="vp-go" disabled={busy || drawing} onClick={() => void act(() => api.agentFrames(proj!.id))}>
-                  {drawn === shots.length ? "Use these frames" : `Approve storyboard · draw ${shots.length - drawn} frame${shots.length - drawn === 1 ? "" : "s"} · ~${usd(proj!.quote.frames)}`}
+                <span>Review the storyboard and shot inputs before filming.</span>
+                <button className="vp-go" disabled={busy || drawing || !canDraw} onClick={() => void act(() => api.agentFrames(proj!.id))}>
+                  {drawn === shots.length ? "Use these frames" : `Approve storyboard · draw ${shots.length - drawn} frame${shots.length - drawn === 1 ? "" : "s"}`}
                 </button>
               </>
             )}
             {proj!.stage === "frames" && (
               <>
-                <span>{drawing ? `Drawing frames… ${drawn}/${shots.length}` : drawn < shots.length ? `${shots.length - drawn} shot${shots.length - drawn === 1 ? " still needs" : "s still need"} a key frame.` : "Redraw any frame you don't like, then film every shot from its frame."}</span>
+                <span>{drawing ? `Drawing frames… ${drawn}/${shots.length}` : drawn < shots.length ? `${shots.length - drawn} shot${shots.length - drawn === 1 ? " still needs" : "s still need"} a key frame.` : "Review the frames and reference selections, then film your shots."}</span>
                 {drawn < shots.length && !drawing ? (
-                  <button className="vp-go" disabled={busy} onClick={() => void act(() => api.agentFrames(proj!.id))}>
-                    {`Draw ${shots.length - drawn} more frame${shots.length - drawn === 1 ? "" : "s"} · ~${usd(proj!.quote.frames)}`}
+                  <button className="vp-go" disabled={busy || !canDraw} onClick={() => void act(() => api.agentFrames(proj!.id))}>
+                    {`Draw ${shots.length - drawn} more frame${shots.length - drawn === 1 ? "" : "s"}`}
                   </button>
-                ) : (
-                  <button className="vp-go" disabled={busy || drawing} onClick={() => void act(() => api.agentFilm(proj!.id))}>
+                ) : (<>
+                  {needsAdapter && <span>Choose an available shooting mode in each shot’s inputs, or change the video model.</span>}
+                  <button className="vp-go" disabled={busy || drawing || needsAdapter} onClick={() => void act(() => api.agentFilm(proj!.id))}>
                     {`Approve frames · film ${shots.length} shots · ~${usd(proj!.quote.shots)}`}
                   </button>
-                )}
+                </>)}
               </>
             )}
             {proj!.stage === "shots" && (
@@ -413,69 +482,50 @@ export function AgentPage(p: { images: CastCard[]; models: { id: string; availab
   );
 }
 
-/** On LOCAL: which model directs, at which quantization, and the command that starts it. */
-function DirectorPicker(p: { say: (m: string) => void }) {
-  const [st, setSt] = useState<DirectorStatus | null>(null);
+function DirectorPicker({say}: { say: (m: string) => void }) {
+  const [status, setStatus] = useState<DirectorStatus | null>(null);
+  const [provider, setProvider] = useState<DirectorProvider>("local");
+  const [model, setModel] = useState("");
   const [open, setOpen] = useState(false);
-  const load = useCallback(() => void api.directorGet().then(setSt).catch(() => {}), []);
-  useEffect(load, [load]);
-  if (!st) return null;
-  const model = st.models.find((m) => m.repo === st.choice.repo) ?? st.models[0];
-  // llama-server names the model after its file; the chosen quantization should be in it
-  const loadedOk = st.running && (st.loaded ?? []).some((x) => x.toUpperCase().includes(st.choice.quant.toUpperCase()));
-  const pick = async (repo: string, quant: string) => {
-    try {
-      await api.directorSet(repo, quant);
-      load();
-    } catch (e) {
-      p.say((e as Error).message);
-    }
+  const [saving, setSaving] = useState(false);
+  const load = useCallback(async () => {
+    const st = await api.directorGet();
+    setStatus(st);
+    setProvider(st.choice.provider);
+    setModel(st.choice.model);
+  }, []);
+  useEffect(() => { void load().catch(e => say(e.message)); }, [load]);
+  if (!status) return null;
+  const save = async () => {
+    setSaving(true);
+    try { await api.directorSet(provider, model.trim()); await load(); setOpen(false); }
+    catch (e) { say((e as Error).message); }
+    finally {setSaving(false);}
   };
-  return (
-    <div className={`ag-director ${open ? "open" : ""}`}>
-      <button className="ag-director-head" onClick={() => setOpen((x) => !x)} aria-expanded={open}>
-        <i className={loadedOk ? "ok" : st.running ? "warn" : "bad"} aria-hidden />
-        <span>Director <b>{st.label}</b></span>
-        <small>{loadedOk ? "running" : st.running ? "another model is loaded" : "not running"}</small>
-      </button>
-      {open && (
-        <div className="ag-director-body">
-          <label>
-            <span>Model</span>
-            <select value={model.repo} onChange={(e) => { const m = st.models.find((x) => x.repo === e.target.value)!; void pick(m.repo, m.quants.some((q) => q.quant === m.quant) ? m.quant : m.quants[0]?.quant ?? m.quant); }}>
-              {st.models.map((m) => (
-                <option key={m.repo} value={m.repo}>{m.label}</option>
-              ))}
-            </select>
-          </label>
-          <label>
-            <span>Quantization</span>
-            <select value={st.choice.quant} onChange={(e) => void pick(model.repo, e.target.value)}>
-              {(model.quants.length ? model.quants : [{ quant: st.choice.quant, gb: 0 }]).map((q) => (
-                <option key={q.quant} value={q.quant}>{q.quant}{q.gb ? ` · ${q.gb} GB` : ""}</option>
-              ))}
-            </select>
-          </label>
-          <small>{model.note} <a href={`https://huggingface.co/${model.repo}`} target="_blank" rel="noreferrer">Hugging Face</a></small>
-          {model.uncensored && <small className="vp-warn">Refusals removed: the director's rules (no celebrity likenesses, real people only from your own pictures, no logos) are only prompt instructions to this model.</small>}
-          <span className="vp-label">{loadedOk ? "Running at" : "Start it on the machine that runs it"}</span>
-          {loadedOk ? (
-            <code>{st.url}</code>
-          ) : (
-            <div className="ag-director-cmd">
-              <code>{st.command}</code>
-              <button onClick={() => void navigator.clipboard?.writeText(st.command).then(() => p.say("Copied the command"), () => {})}>Copy</button>
-            </div>
-          )}
-          <small>The first start downloads the file from Hugging Face. On API the director is {st.cloud} through the Comfy API.</small>
-          <button className="ag-director-check" onClick={load}>Check again</button>
-        </div>
-      )}
-    </div>
-  );
+  return <div className="ag-director">
+    <button className="ag-director-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+      <i className={status.available[status.choice.provider] ? "ok" : "warn"} aria-hidden />
+      <span>Director <b>{status.label}</b></span>
+    </button>
+    {open && <div className="ag-director-body">
+      <label>Provider <select value={provider} onChange={e => {
+        const next = e.target.value as DirectorProvider;
+        setProvider(next); setModel(next === status.choice.provider ? status.choice.model : status.defaults[next]);
+      }}>
+        <option value="local">Local model</option><option value="openai">OpenAI</option><option value="grok">Grok (xAI)</option>
+      </select></label>
+      <label>Model <input value={model} onChange={e => setModel(e.target.value)} list="director-models" /></label>
+      <datalist id="director-models">
+        {(provider === "local" ? status.installed : [status.defaults[provider]]).map(m => <option key={m} value={m} />)}
+      </datalist>
+      {provider !== "local" && <small>Story text and asset descriptions are sent to {provider === "openai" ? "OpenAI" : "xAI"} when you send a message.</small>}
+      {!status.available[provider] && <small className="vp-warn">{provider === "local" ? `Local server unavailable at ${status.localUrl}` : `Set ${provider === "openai" ? "OPENAI_API_KEY" : "XAI_API_KEY"} on the server.`}</small>}
+      <button className="btn small" disabled={saving || !model.trim()} onClick={() => void save()}>Save Director</button>
+    </div>}
+  </div>;
 }
 
-function ShotCard(p: { n: number; shot: AgentShotView; aspect: number; busy: boolean; onRedraw: () => void; onApprove: (v: boolean) => void; onRetake: () => void; onSeconds: (v: number) => void }) {
+function ShotCard(p: { n: number; canFl: boolean; canRef: boolean; shot: AgentShotView; assets: {id:string;prompt:string;url:string}[]; clips: Clip[]; onInputs: (patch:Record<string,unknown>) => void; aspect: number; busy: boolean; onRedraw: () => void; onApprove: (v: boolean) => void; onRetake: () => void; onSeconds: (v: number) => void }) {
   const s = p.shot;
   const [more, setMore] = useState(false);
   const take = s.take;
@@ -514,6 +564,41 @@ function ShotCard(p: { n: number; shot: AgentShotView; aspect: number; busy: boo
         {s.sound && <small>Sound: {s.sound}</small>}
         {s.frame?.error && <small className="vp-warn">{s.frame.error}</small>}
         {take?.error && <small className="vp-warn">{take.error}</small>}
+        <details>
+          <summary>Shot inputs</summary>
+          <fieldset disabled={p.busy || s.frame?.status === "running" || take?.status === "running" || take?.status === "queued"}>
+            <label>Mode <select value={s.videoMode ?? "fl2va"} onChange={e=>p.onInputs({videoMode:e.target.value})}>
+              <option value="fl2va" disabled={!p.canFl}>FL2VA · endpoint frames{p.canFl ? "" : " · unavailable"}</option>
+              <option value="ref2va" disabled={!p.canRef}>Ref2VA · references{p.canRef ? "" : " · unavailable"}</option>
+            </select></label>
+            {(s.videoMode ?? "fl2va") === "fl2va" ? <>
+              <label>Opening frame <select value={s.frameAssetId ?? ""} onChange={e=>p.onInputs({frameAssetId:e.target.value})}>
+                <option value="">Generate keyframe</option>
+                {p.assets.map(a=><option value={a.id} key={a.id}>{a.prompt || a.id}</option>)}
+              </select></label>
+              <label>Closing frame <select value={s.endAssetId ?? ""} onChange={e=>p.onInputs({endAssetId:e.target.value})}>
+                <option value="">Optional</option>
+                {p.assets.map(a=><option value={a.id} key={a.id}>{a.prompt || a.id}</option>)}
+              </select></label>
+            </> : <>
+              <span>Reference images</span>
+              <div className="ag-cast-pick">
+                {p.assets.map(a=>{
+                  const ids=s.referenceIds ?? s.cast;
+                  const selected=ids.includes(a.id);
+                  return <button key={a.id} type="button" className={selected?"on":""} aria-pressed={selected} title={a.prompt || a.id}
+                    disabled={!selected && ids.length >= 9} onClick={()=>p.onInputs({referenceIds:selected ? ids.filter(id=>id!==a.id) : [...ids,a.id]})}>
+                    <img src={a.url} alt={a.prompt || "Reference"} />{selected && <span>{ids.indexOf(a.id)+1}</span>}
+                  </button>;
+                })}
+              </div>
+              <label>Reference clip <select value={s.refClipId ?? ""} onChange={e=>p.onInputs({refClipId:e.target.value})}>
+                <option value="">Optional</option>
+                {p.clips.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}
+              </select></label>
+            </>}
+          </fieldset>
+        </details>
         <button className="ag-more" onClick={() => setMore((x) => !x)}>{more ? "Hide prompts" : "Prompts"}</button>
         {more && (
           <div className="ag-prompts">

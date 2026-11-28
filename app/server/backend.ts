@@ -6,6 +6,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { H3_ADAPTERS, installedH3Adapter, type H3AdapterModel } from "./h3Adapters.js";
 import { DATA_DIR, setComfyTarget } from "./config.js";
 import { resetComfyClient, workflowPath } from "./engines/comfy.js";
 
@@ -20,6 +21,7 @@ export const FEATURES: readonly { id: string; label: string; workflows: readonly
   { id: "seedance", label: "Seedance: Restyle, Re-shoot, Text to video, Create", workflows: [], nodes: ["ByteDance2ReferenceNodeV2", "ByteDance2TextToVideoNode", "LoadVideo", "LoadImage", "SaveVideo"] },
   { id: "depth", label: "Depth maps", workflows: ["backlot_depth"] },
   { id: "prep", label: "Genjustsu prep (depth, vocals, SAM 3)", workflows: ["backlot_genjustsu", "backlot_genjustsu_sam"] },
+  { id: "native-h3", label: "MiniMax H3 · Native FL2VA and Ref2VA", workflows: ["backlot_pika_h3_fl2va", "backlot_pika_h3_ref2va"], nodes: ["BasicScheduler"] },
   { id: "pika", label: "Pika H3 Flex (LOCAL only)", workflows: ["backlot_pika_h3_t2v", "backlot_pika_h3_fl2va", "backlot_pika_h3_ref2va"] },
   { id: "h3", label: "H3 character swap", workflows: ["backlot_h3_swap"] },
   { id: "cast", label: "Character cards (FLUX 3)", workflows: ["backlot_cast"] },
@@ -90,15 +92,31 @@ export type ObjectInfo = Record<string, { input?: { required?: Record<string, un
 
 /** The target's node list. A plain ComfyUI serves /object_info; Comfy Cloud and
  *  comfy-api-proxy serve /api/object_info. */
-export async function objectInfo(b: Backend = current): Promise<ObjectInfo> {
+let inventory: { url: string; result: Promise<ObjectInfo>; expires: number; pending: boolean } | undefined;
+
+export function objectInfo(b: Backend = current, refresh = false): Promise<ObjectInfo> {
+  if (b.target === "cloud") return fetchObjectInfo(b);
+  const url = b.url!.replace(/\/+$/, "");
+  // SwarmUI installations with thousands of nodes can take several seconds to enumerate.
+  if (inventory?.url === url && (inventory.pending || (!refresh && inventory.expires > Date.now()))) return inventory.result;
+  const entry = { url, result: fetchObjectInfo({ ...b, url }), expires: 0, pending: true };
+  inventory = entry;
+  entry.result.then(() => {
+    entry.pending = false;
+    entry.expires = Date.now() + 60_000;
+  }, () => { if (inventory === entry) inventory = undefined; });
+  return entry.result;
+}
+
+async function fetchObjectInfo(b: Backend): Promise<ObjectInfo> {
   const key = process.env.COMFY_API_KEY?.trim();
   const base = b.target === "custom" ? b.url! : CLOUD;
   const headers: Record<string, string> = b.target === "cloud" && key ? { "X-API-Key": key } : {};
   if (b.target === "cloud" && !key) throw new Error("Comfy Cloud needs COMFY_API_KEY in app/.env");
   let last = "";
-  for (const path of ["/api/object_info", "/object_info"]) {
+  for (const path of b.target === "custom" ? ["/object_info", "/api/object_info"] : ["/api/object_info", "/object_info"]) {
     try {
-      const res = await fetch(base + path, { headers, signal: AbortSignal.timeout(20_000) });
+      const res = await fetch(base + path, { headers, signal: AbortSignal.timeout(60_000) });
       if (res.ok) return (await res.json()) as ObjectInfo;
       last = `HTTP ${res.status} from ${base}${path}`;
     } catch (e) {
@@ -140,11 +158,11 @@ function checkGraph(graph: Graph, info: ObjectInfo) {
 }
 
 /** Connect to `b` (or the current backend) and check every feature against it. */
-export async function checkBackend(b: Backend = current): Promise<BackendStatus> {
+export async function checkBackend(b: Backend = current, refresh = false): Promise<BackendStatus> {
   const base = { ...b, apiKey: !!process.env.COMFY_API_KEY?.trim() };
   let info: ObjectInfo;
   try {
-    info = await objectInfo(b);
+    info = await objectInfo(b, refresh);
   } catch (e) {
     return { ...base, connected: false, error: (e as Error).message, features: [] };
   }
@@ -157,18 +175,63 @@ export async function checkBackend(b: Backend = current): Promise<BackendStatus>
         check.missingWorkflows.push(`${name}.json`);
         continue;
       }
-      const { missingNodes, missingFiles, optionalFiles } = checkGraph(JSON.parse(await readFile(path, "utf8")) as Graph, info);
+      const graph = JSON.parse(await readFile(path, "utf8")) as Graph;
+      if (f.id === "native-h3") {
+        for (const [id, n] of Object.entries(graph)) {
+          if (n.class_type === "LoraLoaderModelOnly" || n.class_type === "ManualSigmas") delete graph[id];
+        }
+      }
+      if (f.id === "pika") {
+        const mode = name.endsWith("ref2va") ? "ref2va" : "fl2va";
+        for (const node of Object.values(graph)) if (node.class_type === "LoraLoaderModelOnly" && node.inputs)
+          node.inputs.lora_name = installedH3Adapter(info, "pika-h3", mode) ?? H3_ADAPTERS["pika-h3"][mode];
+      }
+      const { missingNodes, missingFiles, optionalFiles } = checkGraph(graph, info);
+      if (f.id === "pika") missingFiles.push(...optionalFiles.splice(0));
       check.missingNodes.push(...missingNodes.filter((n) => !check.missingNodes.includes(n)));
       check.missingFiles.push(...missingFiles.filter((n) => !check.missingFiles.includes(n)));
       check.optionalFiles.push(...optionalFiles.filter((n) => !check.optionalFiles.includes(n)));
     }
     // graphs the app builds in code: only their node classes need checking
     for (const cls of f.nodes ?? []) if (!info[cls] && !check.missingNodes.includes(cls)) check.missingNodes.push(cls);
+    if (f.id === "depth" && !check.missingNodes.length) check.note = "The preprocessor can download its checkpoint on first use. Its model menu does not confirm the weights are on disk.";
     if (f.id === "seedance") check.note = b.target === "custom" ? "Partner nodes: your ComfyUI calls the Comfy API with your key, sent per job and never stored" : "Partner nodes on Comfy Cloud, billed to your Comfy account";
     check.ok = !check.missingNodes.length && !check.missingFiles.length && !check.missingWorkflows.length;
+    if (f.id === "seedance" && !base.apiKey) {
+      check.ok = false;
+      check.note = "Seedance needs a Comfy partner API key. Native H3 shooting runs on your own backend.";
+    }
     // on Comfy Cloud the cards skip the Klein workflow and run FLUX 3 on the Comfy API
     if (f.id === "cast" && b.target === "cloud") Object.assign(check, { ok: base.apiKey, missingNodes: [], missingFiles: [], optionalFiles: [], note: "Runs FLUX 3 on the Comfy API (the open-weights Klein workflow needs your own ComfyUI)" });
+    if ((f.id === "pika" || f.id === "native-h3") && b.target !== "custom") Object.assign(check, { ok: false, note: "Requires a local ComfyUI backend" });
     features.push(check);
+  }
+  if (b.target === "custom") {
+    for (const model of ["native-h3", ...Object.keys(H3_ADAPTERS)] as ("native-h3" | H3AdapterModel)[]) {
+      for (const mode of ["fl2va", "ref2va"] as const) {
+        const name = "backlot_pika_h3_" + mode;
+        const path = workflowPath(name);
+        const tpl = existsSync(path) ? JSON.parse(await readFile(path, "utf8")) as Graph : {};
+        for (const [id, node] of Object.entries(tpl)) {
+          if (node.class_type === "LoraLoaderModelOnly" && node.inputs) {
+            if (model === "native-h3") delete tpl[id];
+            else node.inputs.lora_name = installedH3Adapter(info, model, mode) ?? H3_ADAPTERS[model][mode];
+          }
+          if (model !== "pika-h3" && node.class_type === "ManualSigmas") delete tpl[id];
+        }
+        const result = checkGraph(tpl, info);
+        const missingNodes = [...result.missingNodes];
+        const classes = mode === "ref2va" ? ["LoadVideo", "GetVideoComponents"] : [];
+        if (model !== "pika-h3") classes.push("BasicScheduler");
+        if (model === "dmd-h3" || model === "lightx2v-h3") classes.push("MiniMaxH3SigmaShift");
+        for (const cls of classes) if (!info[cls]) missingNodes.push(cls);
+        const missingFiles = [...result.missingFiles, ...result.optionalFiles];
+        const missingWorkflows = existsSync(path) ? [] : [name + ".json"];
+        const label = model === "native-h3" ? "MiniMax H3 · Native" : model === "pika-h3" ? "Pika Flex" : model === "dmd-h3" ? "DMD Turbo 8-step" : "LightX2V Turbo";
+        features.push({ id: model + "-" + mode, label: label + " · " + (mode === "fl2va" ? "FL2VA" : "Ref2VA"),
+          ok: !missingNodes.length && !missingFiles.length && !missingWorkflows.length, missingNodes, missingFiles, optionalFiles: [], missingWorkflows });
+      }
+    }
   }
   return { ...base, connected: true, nodes: Object.keys(info).length, features };
 }

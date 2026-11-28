@@ -1,3 +1,4 @@
+import { StudioImagePicker, useStudioImagePicker } from "./StudioImagePicker";
 import { useEffect, useRef, useState } from "react";
 import type { CastCard } from "../../server/shared";
 import { api } from "../api";
@@ -8,6 +9,7 @@ type Stage = { kind: "pick" } | { kind: "uploading"; p: number } | { kind: "buil
 export function CharacterMaker({ onClose, onCreated, onUse }: { onClose: () => void; onCreated: (c: CastCard) => void; onUse: (c: CastCard) => void }) {
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
+  const picker = useStudioImagePicker(1);
   const [name, setName] = useState("");
   const [size, setSize] = useState<"1K" | "2K">("2K");
   const [stage, setStage] = useState<Stage>({ kind: "pick" });
@@ -57,7 +59,7 @@ export function CharacterMaker({ onClose, onCreated, onUse }: { onClose: () => v
     if (!file) return;
     setStage({ kind: "uploading", p: 0 });
     try {
-      const card = await api.makeCharacter({ file, name: name.trim() || undefined, size }, (p) => {
+      const card = await api.makeCharacter({ file, model:picker.model, name: name.trim() || undefined, size }, (p) => {
         if (p >= 1) setStage({ kind: "building", since: Date.now() });
         else setStage({ kind: "uploading", p });
       });
@@ -69,9 +71,6 @@ export function CharacterMaker({ onClose, onCreated, onUse }: { onClose: () => v
   };
 
   const busy = stage.kind === "uploading" || stage.kind === "building";
-  // sheets take ~35-40 s at 2K: show an honest estimate, never 100% until done
-  const est = size === "2K" ? 40 : 30;
-  const buildP = stage.kind === "building" ? Math.min(0.95, (now - stage.since) / 1000 / est) : 0;
 
   return (
     <div className="sheet-backdrop" onClick={() => !busy && onClose()}>
@@ -127,7 +126,7 @@ export function CharacterMaker({ onClose, onCreated, onUse }: { onClose: () => v
                 <span className="field-label">Name</span>
                 <input type="text" value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.stopPropagation()} placeholder="e.g. Hero" disabled={busy} />
               </label>
-              <div className="field-block">
+              {picker.model === "google:nano-banana" && <div className="field-block">
                 <span className="field-label">Resolution</span>
                 <div className="seg" role="radiogroup" aria-label="Resolution">
                   {(["1K", "2K"] as const).map((s) => (
@@ -136,21 +135,20 @@ export function CharacterMaker({ onClose, onCreated, onUse }: { onClose: () => v
                     </button>
                   ))}
                 </div>
-              </div>
+              </div>}
               <div className="field-block">
-                <span className="field-label">Model</span>
-                <span className="maker-model">Nano Banana 2.1 · Comfy API</span>
+                <StudioImagePicker picker={picker} />
               </div>
 
               {busy && (
                 <div className="maker-progress">
-                  <span>{stage.kind === "uploading" ? `Uploading ${Math.round(stage.p * 100)}%` : `Building the sheet… about ${Math.max(1, Math.round(est - (now - (stage as { since: number }).since) / 1000))} s`}</span>
-                  <span className="depth-bar"><i style={{ width: `${Math.round((stage.kind === "uploading" ? stage.p * 0.15 : 0.15 + buildP * 0.85) * 100)}%` }} /></span>
+                  <span>{stage.kind === "uploading" ? `Uploading ${Math.round(stage.p * 100)}%` : `Generating character sheet · ${Math.max(0, Math.floor((now - (stage as { since: number }).since) / 1000))} s elapsed`}</span>
+                  {stage.kind === "uploading" && <span className="depth-bar"><i style={{ width: `${Math.round(stage.p * 100)}%` }} /></span>}
                 </div>
               )}
               {stage.kind === "error" && <div className="pack-error">{stage.message}</div>}
 
-              <button className="generate" disabled={!file || busy} onClick={make}>
+              <button className="generate" disabled={!file || busy || !picker.model} onClick={make}>
                 {busy ? "Making…" : "Make character sheet"}
               </button>
             </div>

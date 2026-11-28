@@ -6,8 +6,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { projectGraph } from "./agent.js";
 import { quantOf } from "./director.js";
+import { H3_ADAPTERS, installedH3Adapter } from "./h3Adapters.js";
+import { exportWorkflow } from "./workflowExport.js";
 import { framesGraph } from "./frames.js";
-import type { AgentProject } from "./shared.js";
+import { frameModelUsd, type AgentProject } from "./shared.js";
 
 type Graph = Record<string, { class_type: string; inputs: Record<string, unknown>; _meta: { title: string } }>;
 const base = { model: "pika-h3" as const, prompt: "a fox runs through snow", quality: "768p", seconds: 7, aspect: 9 / 16, audio: true, seed: 1 };
@@ -82,4 +84,74 @@ test("Director: quantizations are read from GGUF file names", () => {
   assert.equal(quantOf("Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-Q4_K_P.gguf"), "Q4_K_P");
   assert.equal(quantOf("DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00002-of-00004.gguf"), "IQ1_M");
   assert.equal(quantOf("README.md"), undefined);
+});
+
+test("Native H3 uses the base sampler, preserves endpoint or reference inputs, and costs no Comfy credits", () => {
+  assert.equal(frameModelUsd("native-h3", "360p", 1), 0);
+  for (const extra of [{ startFrame: "a.png", endFrame: "b.png" }, { refs: ["prop.png", "actor.png"], refVideo: { path: "reference.mp4", audio: false } }]) {
+    const { graph, files } = framesGraph({ ...base, ...extra, model: "native-h3" });
+    links(graph);
+    assert.equal(titled(graph, "BL:lora"), undefined);
+    assert.equal(titled(graph, "KSamplerSelect")?.inputs.sampler_name, "res_multistep");
+    assert.equal(titled(graph, "H3 base schedule")?.inputs.steps, 20);
+    const h3 = titled(graph, "BL:h3")!;
+    if (extra.refVideo) {
+      assert.equal(h3.class_type, "MiniMaxH3ReferenceToVideo");
+      assert.deepEqual(files.map(f => f.path), ["prop.png", "actor.png", "reference.mp4"]);
+      assert.ok(h3.inputs["ref_videos.ref_video_0"]);
+      assert.equal(h3.inputs["ref_video_audios.ref_video_audio_0"], undefined);
+    } else {
+      assert.equal(h3.class_type, "MiniMaxH3ImageToVideo");
+      assert.ok(h3.inputs.first_frame && h3.inputs.last_frame);
+      assert.deepEqual(files.map(f => f.path), ["a.png", "b.png"]);
+    }
+  }
+  assert.throws(() => framesGraph({ ...base, model: "native-h3", startFrame: "a.png", refs: ["b.png"] }), /endpoint frames or references/);
+});
+
+test("Turbo picks the matching adapter, sigma shift and Euler schedule for both H3 modes", () => {
+  for (const model of ["dmd-h3", "lightx2v-h3"] as const) {
+    for (const mode of ["fl2va", "ref2va"] as const) {
+      const extra = mode === "fl2va" ? {startFrame: "first.png"} : {refs: ["p.png"]};
+      const {graph} = framesGraph({...base, model, ...extra});
+      links(graph);
+      assert.equal(titled(graph, "BL:lora")?.inputs.lora_name, H3_ADAPTERS[model][mode]);
+      const dmd = model === "dmd-h3";
+      const sched = titled(graph, "H3 Turbo schedule")!.inputs;
+      const shift = titled(graph, "H3 Turbo shift")!.inputs;
+      assert.deepEqual([sched.scheduler, sched.steps, shift.shift_video, shift.shift_audio], [dmd ? "beta" : "simple", dmd || mode === "fl2va" ? 8 : 4, 12, dmd ? 4 : 3]);
+      assert.equal(titled(graph, "KSamplerSelect")?.inputs.sampler_name, "euler");
+      assert.equal(frameModelUsd(model, "480p", 5), 0);
+    }
+  }
+});
+
+test("adapter discovery preserves installed subfolders and distinguishes frame and reference weights", () => {
+  const file = "h3/" + H3_ADAPTERS["dmd-h3"].ref2va;
+  for (const field of [[[file]], ["COMBO", {options:[file]}]]) {
+    const info = {LoraLoaderModelOnly: {input: {required: {lora_name: field}}}};
+    assert.equal(installedH3Adapter(info, "dmd-h3", "ref2va"), file);
+    assert.equal(installedH3Adapter(info, "dmd-h3", "fl2va"), undefined);
+  }
+});
+
+test("local restyle exports an independent style picture after any character sheet", async () => {
+  for (const characters of [0, 2]) {
+    const {graph} = await exportWorkflow({tool: "restyle", model: "native:base", characters, styleImage: true});
+    const inputs = Object.values(graph).find(n => n.class_type === "MiniMaxH3ReferenceToVideo")!.inputs;
+    const index = characters ? 1 : 0;
+    const [id] = inputs["ref_images.ref_image_" + index] as [string, number];
+    assert.equal(graph[id].inputs.image, "style.png");
+    assert.ok(String(inputs.prompt).includes("<Picture " + (index + 1) + ">"));
+    assert.ok(inputs["ref_videos.ref_video_0"]);
+  }
+});
+
+test("native character swap applies the chosen optional adapter to the base schedule", async () => {
+  const {graph} = await exportWorkflow({tool: "swap", mode: "recast", model: "native:base-swap", lora: "akatz-swap-v1", characters: 1});
+  const entries = Object.entries(graph);
+  const [id, adapter] = entries.find(([,n]) => n.class_type === "LoraLoaderModelOnly")!;
+  assert.equal(adapter.inputs.lora_name, "h3_character_swap_pro4500_1000.safetensors");
+  assert.deepEqual(entries.find(([,n]) => n.class_type === "BasicGuider")![1].inputs.model, [id, 0]);
+  assert.equal(entries.find(([,n]) => n.class_type === "BasicScheduler")![1].inputs.steps, 20);
 });

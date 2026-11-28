@@ -13,6 +13,8 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { DATA_DIR, ENGINE, WORKFLOW_DIR } from "./config.js";
 import { comfyClient, findByTitle, loadGraph } from "./engines/comfy.js";
+import { currentBackend } from "./backend.js";
+import { runLocalGraph } from "./localGraph.js";
 import { probe } from "./media.js";
 
 export const DEPTH_DIR = join(DATA_DIR, "depth");
@@ -132,10 +134,19 @@ async function localDepth(clipPath: string, out: string, hooks: DepthHooks) {
 }
 
 async function comfyDepth(clipPath: string, out: string, hooks: DepthHooks) {
-  const c = comfyClient();
+  const target = currentBackend();
   const graph = await loadGraph("backlot_depth");
   const outId = findByTitle(graph, "BL:output")[0];
   if (!outId) throw new Error("workflows/backlot_depth.json has no node titled BL:output");
+  if (target.target === "custom") {
+    await runLocalGraph({
+      graph, outputId: outId, outPath: out, baseUrl: target.url, signal: hooks.signal,
+      uploads: findByTitle(graph, "BL:video").map(nodeId => ({ nodeId, field: "file", path: clipPath })),
+      onProgress: fraction => hooks.progress(fraction, "Depth Anything V2 (GPU)"),
+    });
+    return;
+  }
+  const c = comfyClient();
   const wf = c.workflows.fromJson(structuredClone(graph));
   for (const id of findByTitle(graph, "BL:video")) wf.setInput(id, "file", c.assets.fromFile(clipPath));
   hooks.progress(0, "Submitting depth to Comfy");

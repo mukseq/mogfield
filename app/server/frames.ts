@@ -7,12 +7,14 @@
 
 import { writeFile } from "node:fs/promises";
 import { basename } from "node:path";
-import { currentBackend } from "./backend.js";
+import { isH3Adapter, installedH3Adapter, installedH3File, H3_ADAPTERS } from "./h3Adapters.js";
+import { currentBackend, objectInfo } from "./backend.js";
 import { comfyClient, runGraph } from "./engines/comfy.js";
+import { runLocalGraph } from "./localGraph.js";
 import { pikaGraph } from "./pika.js";
 import { nearestRatio } from "./providers/schemaFill.js";
 import type { ProviderHooks } from "./providers/types.js";
-import { FRAME_MODELS, snapSeconds, type FrameModel } from "./shared.js";
+import { FRAME_MODELS, H3_LORAS, isLocalH3, snapSeconds, type FrameModel } from "./shared.js";
 
 type Node = { class_type: string; inputs: Record<string, unknown>; _meta: { title: string } };
 
@@ -27,7 +29,9 @@ export interface FramesInput {
   aspect: number;
   audio: boolean;
   seed?: number;
-  /** Pika H3 Flex: reference pictures, when there is no start frame */
+  /** A curated character-swap adapter on the native Ref2VA base. */
+  characterLoraFile?: string;
+  /** H3 reference pictures, when there is no start frame */
   refs?: string[];
   /** Pika H3 Flex: the take as a reference video, fitted to H3's grid */
   refVideo?: { path: string; audio: boolean };
@@ -40,7 +44,7 @@ export function framesGraph(i: FramesInput): { graph: Record<string, Node>; outI
   // H3 and LTX 2.5 take an end frame only together with a start frame
   if (m.text && i.endFrame && !i.startFrame) throw new Error(`${m.label} needs a start frame to go with the end frame`);
   // with the take as a reference the output matches the take's own length
-  if (i.model === "pika-h3") return pikaGraph({ ...i, seconds: i.refVideo ? i.seconds : snapSeconds(i.model, Math.min(m.max, Math.max(m.min, i.seconds))) });
+  if (isLocalH3(i.model)) return pikaGraph({ ...i, native: i.model === "native-h3", adapter: isH3Adapter(i.model) ? i.model : undefined, seconds: i.refVideo ? i.seconds : snapSeconds(i.model, Math.min(m.max, Math.max(m.min, i.seconds))) });
   const graph: Record<string, Node> = {};
   const files: { id: string; path: string }[] = [];
   let n = 0;
@@ -134,15 +138,45 @@ export function framesGraph(i: FramesInput): { graph: Record<string, Node>; outI
   return { graph, outId, files };
 }
 
+/** Export the same loader keys Comfy displays, including adapters installed in a subfolder. */
+export async function bindExportAdapters<T extends Record<string, {class_type: string; inputs: Record<string, unknown>}>>(graph: T): Promise<T> {
+  if (currentBackend().target !== "custom") return graph;
+  const files = new Set<string>([...Object.values(H3_ADAPTERS).flatMap(a => [a.fl2va, a.ref2va]), ...H3_LORAS.map(l => l.file).filter(Boolean)]);
+  const loaders = Object.values(graph).filter(n => n.class_type === "LoraLoaderModelOnly" && typeof n.inputs.lora_name === "string" && files.has(n.inputs.lora_name));
+  if (!loaders.length) return graph;
+  const info = await objectInfo().catch(() => undefined);
+  if (!info) return graph;
+  for (const loader of loaders) {
+    const name = String(loader.inputs.lora_name);
+    loader.inputs.lora_name = installedH3File(info, name) ?? name;
+  }
+  return graph;
+}
+
 /** Run the graph on the current backend and save the video to outPath. */
 export async function runFrames(i: FramesInput, outPath: string, hooks: ProviderHooks): Promise<void> {
   const key = process.env.COMFY_API_KEY?.trim();
-  const local = currentBackend().target === "custom";
+  const backend = currentBackend();
+  const local = backend.target === "custom";
   // Comfy Cloud does not serve Pika H3 Flex: it runs on your own ComfyUI, without a key
-  if (i.model === "pika-h3" && !local) throw new Error("Pika H3 Flex runs on your own ComfyUI: switch Where it runs to LOCAL");
-  if (!key && i.model !== "pika-h3") throw new Error("Comfy API key missing: add COMFY_API_KEY to app/.env and restart");
+  if (isLocalH3(i.model) && !local) throw new Error("Native H3 and Pika H3 Flex require a local ComfyUI backend");
+  if (!key && !isLocalH3(i.model)) throw new Error("Comfy API key missing: add COMFY_API_KEY to app/.env and restart");
   const { graph, outId, files } = framesGraph(i);
+  if (isH3Adapter(i.model)) {
+    const mode = i.refs?.length || i.refVideo ? "ref2va" : "fl2va";
+    const installed = installedH3Adapter(await objectInfo(backend), i.model, mode);
+    if (!installed) throw new Error("Install " + H3_ADAPTERS[i.model][mode] + " in the selected ComfyUI for " + mode);
+    Object.values(graph).find(n => n._meta.title === "BL:lora")!.inputs.lora_name = installed;
+  }
   await writeFile(outPath.replace(/\.mp4$/i, "") + ".workflow.json", JSON.stringify(graph, null, 2)).catch(() => {});
+  if (isLocalH3(i.model)) {
+    await runLocalGraph({
+      graph, outputId: outId, outPath, signal: hooks.signal, baseUrl: backend.url,
+      uploads: files.map((f) => ({ nodeId: f.id, field: f.field ?? "image", path: f.path, kind: f.field === "file" ? "video" : "image" })),
+      onProgress: (p) => hooks.progress(p, "Generating with local ComfyUI"),
+    });
+    return;
+  }
   const c = comfyClient();
   const wf = c.workflows.fromJson(structuredClone(graph));
   for (const f of files) wf.setInput(f.id, f.field ?? "image", c.assets.fromFile(f.path));

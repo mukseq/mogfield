@@ -8,7 +8,9 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { currentBackend } from "../backend.js";
+import { checkBackend, currentBackend, objectInfo } from "../backend.js";
+import { H3_LORAS } from "../shared.js";
+import { installedH3File } from "../h3Adapters.js";
 import { runFrames } from "../frames.js";
 import { probe } from "../media.js";
 import { fitTake, h3Frames, h3Size } from "./h3Cloud.js";
@@ -24,16 +26,22 @@ const base = {
 /** Prompts are written with @Video1 / @Image1; H3 reads <Video 1> / <Picture 1>. */
 export const h3Tags = (prompt: string) => prompt.replace(/@video(\d+)/gi, "<Video $1>").replace(/@image(\d+)/gi, "<Picture $1>");
 
+async function refReadiness(model: "native-h3" | "pika-h3") {
+  if (currentBackend().target !== "custom") return {available: false, needs: "Requires local ComfyUI"};
+  const status = await checkBackend();
+  const ref = status.features.find(f => f.id === model + "-ref2va");
+  return {available: ref?.ok === true, needs: ref?.ok ? undefined : status.error ?? (ref && [...ref.missingNodes, ...ref.missingFiles, ...ref.missingWorkflows].join(", ")) ?? "Requires the H3 Ref2VA workflow"};
+}
+
 export const pikaH3: Provider = {
   id: "pika",
   label: "Pika H3 Flex",
 
   async models(): Promise<ModelOption[]> {
-    const ready = currentBackend().target === "custom";
-    const needs = ready ? undefined : "Runs on your own ComfyUI: switch Where it runs to LOCAL";
+    const readiness = await refReadiness("pika-h3");
     return [
-      { ...base, qualities: [...base.qualities], id: "pika:h3-flex", label: "Pika H3 Flex", badges: ["Video + audio", "Open weights"], available: ready, needs },
-      { ...base, qualities: [...base.qualities], id: "pika:h3-flex-swap", label: "Pika H3 Flex · Character Swap", badges: ["No prep", "Open weights"], available: ready, needs },
+      { ...base, qualities: [...base.qualities], id: "pika:h3-flex", label: "Pika H3 Flex", badges: ["Video + audio", "Open weights"], ...readiness },
+      { ...base, qualities: [...base.qualities], id: "pika:h3-flex-swap", label: "Pika H3 Flex · Character Swap", badges: ["No prep", "Open weights"], ...readiness },
     ];
   },
 
@@ -49,12 +57,19 @@ export const pikaH3: Provider = {
       await fitTake(job.clipPath, take, width, height, h3Frames(seconds));
       hooks.step?.("inputs", "done");
       const picture = job.characterPath ?? job.sheetPath;
+      const characterLora = job.model === "base-swap" && H3_LORAS.find(l => l.id === job.lora && l.file);
+      let characterLoraFile: string | undefined;
+      if (characterLora) {
+        characterLoraFile = installedH3File(await objectInfo(), characterLora.file);
+        if (!characterLoraFile) throw new Error("Install " + characterLora.file + " or select No LoRA for this take.");
+      }
       hooks.step?.("upload", "running");
       await runFrames(
         {
-          model: "pika-h3",
+          model: job.model === "base" || job.model === "base-swap" ? "native-h3" : "pika-h3",
           prompt: h3Tags(job.prompt),
-          refs: picture ? [picture] : [],
+          characterLoraFile,
+          refs: [picture, job.styleImagePath].filter((path): path is string => !!path),
           refVideo: { path: take, audio: src.hasAudio && job.sendAudio !== false },
           quality: job.quality,
           seconds,
@@ -79,4 +94,19 @@ export const pikaH3: Provider = {
       await rm(dir, { recursive: true, force: true });
     }
   },
+};
+
+export const nativeH3: Provider = {
+  id: "native",
+  label: "MiniMax H3 Native",
+  async models() {
+    const readiness = await refReadiness("native-h3");
+    const info = readiness.available ? await objectInfo() : {};
+    const loras = H3_LORAS.map(l => ({ id: l.id, label: l.label, by: l.by, url: l.url, installed: !l.file || !!installedH3File(info, l.file) }));
+    return [
+      { ...base, qualities: [...base.qualities], id: "native:base", label: "MiniMax H3 · Native", badges: ["Ref2VA"], ...readiness },
+      { ...base, qualities: [...base.qualities], id: "native:base-swap", label: "MiniMax H3 · Native swap", badges: ["Ref2VA"], ...readiness, loras },
+    ];
+  },
+  generate: pikaH3.generate,
 };

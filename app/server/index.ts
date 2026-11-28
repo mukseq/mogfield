@@ -15,6 +15,9 @@ import { depthPath, generateDepth } from "./depth.js";
 import { prepareGenjustsu, preparationUrls, readWavSamples, sameSamples, sourceAudioSamples, verifyPreparation, type PreparationResult } from "./genjustsu.js";
 import { adoptLegacyPreparations, loadPreparations, persistPreparation, type SourceCandidate } from "./preparationStore.js";
 import { exportWorkflow, type ExportRequest } from "./workflowExport.js";
+import { jsonStore } from "./jsonStore.js";
+import { resolveStudioModel, studioImage, studioImageModels } from "./studioImages.js";
+import { SHEET_PROMPT, editPrompt } from "./characters.js";
 import { agentRoutes } from "./agent.js";
 import { currentVisitor, OwnedMap, onPurged, ownerOf, PER_VISITOR, runAs, sweepExpired } from "./scope.js";
 import { failRunning, finishAll, H3_STEPS, makeSteps, PREPARATION_STEPS, REFV_STEPS, SEEDANCE_STEPS, setStep } from "./steps.js";
@@ -22,6 +25,7 @@ import { describeStyle, editCharacterPhoto, fluxCard, geminiImage, makeCharacter
 import { catalogModel, catalogModels, runCatalogModel } from "./providers/catalog.js";
 import { downloadLink } from "./links.js";
 import { checkBackend, currentBackend, loadBackend, saveBackend, type Backend } from "./backend.js";
+import { bindExportAdapters } from "./frames.js";
 import { PIKA_MAX_REFS } from "./pika.js";
 import { downloadScript } from "./models.js";
 import { isFrameModel, listTakes, startExtend, startFramesTake, startTake } from "./t2v.js";
@@ -36,7 +40,7 @@ import { comfyCast, comfyEngine } from "./engines/comfy.js";
 import { previewEngine } from "./engines/preview.js";
 import type { Engine } from "./engines/types.js";
 import { exec, ffmpegWithProgress, normalise, poster, probe, restoreSourceAudio, trimVideo } from "./media.js";
-import { AB_LAYOUT, FRAME_MODELS, snapSeconds, RESHOOT_ANGLES, T2V_ASPECTS, type T2vAspect,
+import { AB_LAYOUT, FRAME_MODELS, isLocalH3, snapSeconds, RESHOOT_ANGLES, T2V_ASPECTS, type T2vAspect,
   ASPECTS, CAMERA_PRESETS, H3_LORAS, LENSES, linkSource, type CastCard, type Clip, type DepthJob, type Preparation, type Render, type RenderEvent, type RenderParams, type ReshootView,
 } from "./shared.js";
 
@@ -90,6 +94,7 @@ async function loadLibrary() {
     /* first run */
   }
 }
+const writeLibrary = jsonStore(LIBRARY_FILE);
 let saveTimer: NodeJS.Timeout | null = null;
 function saveLibrary() {
   if (saveTimer) clearTimeout(saveTimer);
@@ -97,7 +102,7 @@ function saveLibrary() {
     library.images = casts.all();
     // every take, so the queue still shows failed and interrupted ones after a restart
     library.renders = renders.all().sort((a, b) => b.createdAt - a.createdAt).slice(0, 200);
-    void writeFile(LIBRARY_FILE, JSON.stringify(library, null, 2)).catch((e) => console.error("library save failed:", e));
+    void writeLibrary(library).catch((e) => console.error("library save failed:", e));
   }, 200);
 }
 
@@ -514,8 +519,9 @@ app.post("/api/cast", async (c) => {
   if (!prompt) return c.json({ error: "describe the character or set" }, 400);
   const path = join(UPLOAD_DIR, `cast-${id}.png`);
   try {
-    // your own ComfyUI runs the open-weights FLUX 3 Image Klein workflow; Comfy Cloud has no Klein files, so FLUX 3 runs on the Comfy API
-    if (ENGINE === "comfy") await comfyCast(prompt, Math.floor(Math.random() * 2 ** 31), path);
+    const model = await resolveStudioModel(body.model, 0);
+    if (model) await studioImage({ model, prompt, refPaths: [], aspect: kind === "place" ? "16:9" : "3:4", outPath: path, signal: c.req.raw.signal });
+    else if (ENGINE === "comfy") await comfyCast(prompt, Math.floor(Math.random() * 2 ** 31), path);
     else await fluxCard(prompt, path, kind === "place" ? "16:9" : "3:4", c.req.raw.signal);
   } catch (e) {
     return upstreamError(c, e);
@@ -571,7 +577,9 @@ app.post("/api/characters", async (c) => {
   const id = randomUUID().slice(0, 8);
   const sheetPath = join(UPLOAD_DIR, `cast-${id}.png`);
   try {
-    await makeCharacterSheet(photoPath, sheetPath, size, c.req.raw.signal);
+    const model = await resolveStudioModel(body.model, 1);
+    if (model) await studioImage({model, size, prompt:SHEET_PROMPT,refPaths:[photoPath],aspect:"16:9",outPath:sheetPath,signal:c.req.raw.signal});
+    else await makeCharacterSheet(photoPath, sheetPath, size, c.req.raw.signal);
   } catch (e) {
     saveLibrary();
     return upstreamError(c, e);
@@ -637,7 +645,9 @@ app.post("/api/studio/picture", async (c) => {
   const path = join(UPLOAD_DIR, `cast-${id}.png`);
   try {
     const dims = await probe(base.path).catch(() => ({ width: 1, height: 1 }));
-    await editCharacterPhoto({ photoPath: base.path, elements, note, refPaths, aspect: dims.width / dims.height, outPath: path, signal: c.req.raw.signal });
+    const model = await resolveStudioModel(one(body.model), refPaths.length + 1);
+    if (model) await studioImage({model, prompt:editPrompt(elements,note,refPaths.length),refPaths:[base.path,...refPaths],aspect:nearestRatio(dims.width/dims.height),outPath:path,signal:c.req.raw.signal});
+    else await editCharacterPhoto({ photoPath: base.path, elements, note, refPaths, aspect: dims.width / dims.height, outPath: path, signal: c.req.raw.signal });
   } catch (e) {
     return upstreamError(c, e);
   } finally {
@@ -650,7 +660,7 @@ app.post("/api/studio/picture", async (c) => {
 });
 
 app.post("/api/studio/board", async (c) => {
-  const b = await c.req.json().catch(() => ({})) as { pictureId?: string; name?: string; size?: string };
+  const b = await c.req.json().catch(() => ({})) as { pictureId?: string; name?: string; size?: string; model?: string };
   const picture = b.pictureId ? casts.get(b.pictureId) : undefined;
   if (!picture) return c.json({ error: "pick the picture to turn into a board" }, 400);
   const capped = studioCap(c);
@@ -659,7 +669,9 @@ app.post("/api/studio/board", async (c) => {
   const id = randomUUID().slice(0, 8);
   const sheetPath = join(UPLOAD_DIR, `cast-${id}.png`);
   try {
-    await makeCharacterSheet(picture.path, sheetPath, b.size === "1K" ? "1K" : "2K", c.req.raw.signal);
+    const model = await resolveStudioModel(b.model, 1);
+    if (model) await studioImage({model, size: b.size === "1K" ? "1K" : "2K", prompt:SHEET_PROMPT,refPaths:[picture.path],aspect:"16:9",outPath:sheetPath,signal:c.req.raw.signal});
+    else await makeCharacterSheet(picture.path, sheetPath, b.size === "1K" ? "1K" : "2K", c.req.raw.signal);
   } catch (e) {
     return upstreamError(c, e);
   }
@@ -749,6 +761,7 @@ function validate(b: Partial<RenderParams>): RenderParams | string {
   if (!(b.lens! in LENSES)) return "unknown lens";
   if (b.aspect !== "native" && !ASPECTS.includes(b.aspect as never)) return "unknown aspect";
   if (b.lut && b.lut !== "none" && (!b.lut.endsWith(".cube") || b.lut.includes("/") || !existsSync(join(LUT_DIR, b.lut)))) return "unknown LUT";
+  if (b.styleImageId && (!casts.has(b.styleImageId) || !/^(native|pika):/.test(b.model ?? ""))) return "Select a library style picture with a local H3 model";
   const num = (v: unknown, lo: number, hi: number, d: number) => (typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d);
   return {
     clipId: b.clipId,
@@ -765,6 +778,7 @@ function validate(b: Partial<RenderParams>): RenderParams | string {
     halation: num(b.halation, 0, 1.5, 0.3),
     aspect: b.aspect!,
     castId: b.castId && casts.has(b.castId) ? b.castId : undefined,
+    styleImageId: b.styleImageId,
     castIds: Array.isArray(b.castIds) ? b.castIds.filter((x): x is string => typeof x === "string" && casts.has(x)).slice(0, 4) : undefined,
     model: typeof b.model === "string" && /^[a-z0-9_-]+:[\w./ -]+$/i.test(b.model) ? b.model : undefined,
     quality: b.quality === "480p" || b.quality === "768p" || b.quality === "1080p" || b.quality === "2K" ? b.quality : "720p",
@@ -810,7 +824,7 @@ app.post("/api/renders", async (c) => {
   if (needsPreparation && preparation && (preparation.clipId !== params.clipId || !sameTrim(preparation.trim, params.trim)))
     return c.json({ error: "This approved preparation belongs to a different clip or trim. Prepare and review the current take." }, 409);
   // H3 and Pika H3 Flex character swap may also use an approved preparation (the SAM 3 silhouette take) instead of the raw video
-  const swap = target?.provider.id === "h3" || (target?.provider.id === "pika" && target.model === "h3-flex-swap");
+  const swap = params.model === "native:base-swap" || target?.provider.id === "h3" || (target?.provider.id === "pika" && target.model === "h3-flex-swap");
   const optionalPreparation = params.mode === "recast" && swap;
   if (optionalPreparation && params.preparationId && (!preparation?.approved || !preparation.result || preparation.clipId !== params.clipId || !sameTrim(preparation.trim, params.trim)))
     return c.json({ error: "That preparation is not approved for this clip and trim." }, 409);
@@ -821,7 +835,7 @@ app.post("/api/renders", async (c) => {
   const id = randomUUID().slice(0, 8);
   const r: Render = {
     id, params, status: "queued", progress: 0, message: "Queued", engine: ENGINE, createdAt: Date.now(), take: ++takeCounter,
-    ...(target?.provider.id === "comfy" ? { steps: makeSteps(SEEDANCE_STEPS) } : swap ? { steps: makeSteps(H3_STEPS) } : target?.provider.id === "refv" || target?.provider.id === "pika" ? { steps: makeSteps(REFV_STEPS) } : {}),
+    ...(target?.provider.id === "comfy" ? { steps: makeSteps(SEEDANCE_STEPS) } : swap ? { steps: makeSteps(H3_STEPS) } : target?.provider.id === "refv" || target?.provider.id === "pika" || target?.provider.id === "native" ? { steps: makeSteps(REFV_STEPS) } : {}),
   };
   renders.set(id, r);
   saveLibrary(); // a queued take survives a restart (as interrupted) and shows in the queue
@@ -866,6 +880,7 @@ app.post("/api/renders", async (c) => {
             reshoot: params.reshoot,
             reshootView: params.reshootView,
             style: params.style,
+            styleImagePath: params.styleImageId && casts.get(params.styleImageId)?.path,
             outPath: out,
           },
           {
@@ -1144,18 +1159,28 @@ app.get("/api/credits", async (c) => {
 });
 
 // The whole Comfy API catalog: every model that makes a video or a picture from a prompt.
+app.get("/api/studio/image-models", async (c) => c.json(await studioImageModels()));
+
 app.get("/api/catalog", (c) => c.json(catalogModels(c.req.query("output") === "image" ? "image" : "video")));
 
 // Create Image: a prompt (+ up to 4 reference pictures) through any image model in the catalog.
 app.post("/api/image", async (c) => {
-  const b = (await c.req.json().catch(() => ({}))) as { prompt?: unknown; model?: unknown; imageIds?: unknown; aspect?: unknown; quality?: unknown };
+  const b = (await c.req.json().catch(() => ({}))) as { prompt?: unknown; model?: unknown; imageIds?: unknown; aspect?: unknown; quality?: unknown; assetName?: unknown; assetType?: unknown };
   const prompt = typeof b.prompt === "string" ? b.prompt.trim().slice(0, 4000) : "";
   if (!prompt) return c.json({ error: "describe the picture" }, 400);
-  const id0 = typeof b.model === "string" && b.model ? b.model : SHEET_MODEL;
-  const listed = catalogModel(id0);
-  if (id0 !== SHEET_MODEL && !listed?.outputs.includes("image")) return c.json({ error: "pick an image model from the list" }, 400);
+  if (b.imageIds !== undefined && (!Array.isArray(b.imageIds) || b.imageIds.length > 10 || b.imageIds.some(id => typeof id !== "string" || !casts.has(id)))) return c.json({error:"Select valid reference images from your library"},400);
+  const images = ((b.imageIds ?? []) as string[]).map(id => casts.get(id)!);
+  let id0: string;
+  try {
+    id0 = (await resolveStudioModel(b.model, images.length)) ?? SHEET_MODEL;
+  } catch (error) {
+    return upstreamError(c, error);
+  }
+  const direct = /^(local|openai|xai|google):/.test(id0);
+  if (!direct && currentBackend().target === "custom") return c.json({ error: "Choose an installed image model or a configured direct provider in LOCAL mode" }, 400);
+  const listed = direct ? undefined : catalogModel(id0);
+  if (!direct && id0 !== SHEET_MODEL && !listed?.outputs.includes("image")) return c.json({ error: "pick an image model from the list" }, 400);
   if (listed?.needs) return c.json({ error: `${listed.label}: ${listed.needs.toLowerCase()}, so it cannot run from Create Image` }, 400);
-  const images = (Array.isArray(b.imageIds) ? b.imageIds : []).filter((x): x is string => typeof x === "string").map((x) => casts.get(x)).filter((x): x is NonNullable<typeof x> => !!x).slice(0, 4);
   const aspect = typeof b.aspect === "string" && b.aspect in T2V_ASPECTS ? T2V_ASPECTS[b.aspect as T2vAspect] : 1;
   const capped = studioCap(c);
   if (capped) return c.json({ error: capped }, 429);
@@ -1163,12 +1188,15 @@ app.post("/api/image", async (c) => {
   const path = join(UPLOAD_DIR, `cast-${id}.png`);
   try {
     // Gemini image models take a contents/parts request the schema filler does not write
-    if (id0.startsWith("vertexai/")) await geminiImage(id0, images.map((i) => i.path), prompt, nearestRatio(aspect), b.quality === "1K" ? "1K" : "2K", path, c.req.raw.signal);
+    if (direct) await studioImage({model:id0, prompt, refPaths:images.map(i=>i.path), aspect:nearestRatio(aspect), outPath:path, signal:c.req.raw.signal});
+    else if (id0.startsWith("vertexai/")) await geminiImage(id0, images.map((i) => i.path), prompt, nearestRatio(aspect), b.quality === "1K" ? "1K" : "2K", path, c.req.raw.signal);
     else await runCatalogModel({ model: id0, output: "image", prompt, imagePaths: images.map((i) => i.path), quality: typeof b.quality === "string" ? b.quality : "1080p", aspect, outPath: path }, { progress: () => {}, signal: c.req.raw.signal });
   } catch (e) {
     return upstreamError(c, e);
   }
-  const card = { id, kind: "character" as const, prompt: `${prompt.replace(/\s+/g, " ").slice(0, 60)} (image)`, url: `/media/uploads/${basename(path)}`, engine: ENGINE, path, saved: true, createdAt: Date.now() };
+  const assetType: NonNullable<CastCard["assetType"]> = b.assetType === "prop" || b.assetType === "character" || b.assetType === "location" ? b.assetType : "keyframe";
+  const name = (typeof b.assetName === "string" && b.assetName.trim()) || prompt;
+  const card = { id, kind: assetType === "location" ? "place" as const : "character" as const, assetType, imageModel:id0, prompt: name.replace(/\s+/g, " ").slice(0, 60) + " (image)", url: "/media/uploads/" + basename(path), engine: ENGINE, path, saved: true, createdAt: Date.now() };
   casts.set(id, card);
   saveLibrary();
   return c.json(publicCast(card));
@@ -1189,11 +1217,19 @@ const nearestAspect = (ratio: number) => (Object.keys(T2V_ASPECTS) as T2vAspect[
 
 // Start / end frame video: a clip that starts on one picture and/or lands on another.
 app.post("/api/frames", async (c) => {
-  const b = (await c.req.json().catch(() => ({}))) as { prompt?: unknown; startId?: unknown; endId?: unknown; refIds?: unknown; model?: unknown; quality?: unknown; seconds?: unknown; aspect?: unknown; audio?: unknown };
+  const b = (await c.req.json().catch(() => ({}))) as { prompt?: unknown; startId?: unknown; endId?: unknown; refIds?: unknown; refVideoId?: unknown; model?: unknown; quality?: unknown; seconds?: unknown; aspect?: unknown; audio?: unknown };
   if (!isFrameModel(b.model)) return c.json({ error: "pick a model" }, 400);
   const card = (x: unknown) => (typeof x === "string" ? casts.get(x) : undefined);
   const start = card(b.startId);
   const end = card(b.endId);
+  const localH3 = isLocalH3(b.model);
+  const refVideo = typeof b.refVideoId === "string" ? clips.get(b.refVideoId) : undefined;
+  const refs = Array.isArray(b.refIds) ? b.refIds.map(card) : [];
+  if ((b.startId && !start) || (b.endId && !end) || (b.refVideoId && !refVideo) || refs.some((r) => !r))
+    return c.json({ error: "A selected reference is unavailable" }, 400);
+  if (refs.length > PIKA_MAX_REFS || ((refVideo || refs.length) && (!localH3 || start || end)))
+    return c.json({ error: "Select up to nine reference pictures and one clip, or select endpoint frames" }, 400);
+  if (localH3 && currentBackend().target !== "custom") return c.json({ error: "This model requires your local ComfyUI" }, 400);
   if (!start && !end && !FRAME_MODELS[b.model].text) return c.json({ error: "add a start frame or an end frame" }, 400);
   if (FRAME_MODELS[b.model].needsStart && !start) return c.json({ error: `${FRAME_MODELS[b.model].label} needs a start frame` }, 400);
   // H3 and LTX take an end frame only next to a start frame
@@ -1214,9 +1250,8 @@ app.post("/api/frames", async (c) => {
       aspect, audio: b.audio !== false,
       start: start && { id: start.id, path: start.path }, end: end && { id: end.id, path: end.path },
       // Pika H3 Flex films from reference pictures when there is no start frame
-      refs: b.model === "pika-h3" && !start && Array.isArray(b.refIds)
-        ? b.refIds.map(card).filter((x): x is NonNullable<typeof x> => !!x).slice(0, PIKA_MAX_REFS).map((x) => ({ id: x.id, path: x.path }))
-        : undefined,
+      refs: refs.filter((x): x is NonNullable<typeof x> => !!x).map((x) => ({ id: x.id, path: x.path })),
+      refVideo: refVideo && { id: refVideo.id, path: refVideo.path },
     }),
   );
 });
@@ -1265,7 +1300,7 @@ app.post("/api/backend", async (c) => {
   const url = typeof body.url === "string" ? body.url.trim() : "";
   if (target === "custom" && !/^https?:\/\/[^\s/]+/i.test(url)) return c.json({ error: "enter your ComfyUI address, e.g. http://127.0.0.1:8189" }, 400);
   const next: Backend = target === "custom" ? { target, url } : { target };
-  if (body.test === true) return c.json(await checkBackend(next));
+  if (body.test === true) return c.json(await checkBackend(next, true));
   await saveBackend(next);
   return c.json(await checkBackend(currentBackend()));
 });
@@ -1278,7 +1313,9 @@ app.post("/api/workflow-export", async (c) => {
   if (!["create", "extend", "reshoot", "restyle", "swap", "image"].includes(b.tool)) return c.json({ error: "unknown tool" }, 400);
   for (const k of ["prompt", "style", "setting"] as const) if (typeof b[k] === "string") b[k] = b[k].slice(0, 6000);
   try {
-    return c.json(await exportWorkflow(b));
+    const out = await exportWorkflow(b);
+    await bindExportAdapters(out.graph);
+    return c.json(out);
   } catch (e) {
     return c.json({ error: (e as Error).message }, 400);
   }
@@ -1286,13 +1323,18 @@ app.post("/api/workflow-export", async (c) => {
 
 app.get("/api/workflows/:name", async (c) => {
   const name = c.req.param("name").replace(/[^a-z0-9_-]/gi, "");
+  if (name === "native_h3_fl2va" || name === "native_h3_ref2va") {
+    const frames = name === "native_h3_fl2va";
+    const { graph } = await exportWorkflow({tool: "create", model: "native-h3", start: frames, end: frames, refs: frames ? 0 : 1, refVideo: !frames, quality: "480p", seconds: 5});
+    return c.json(graph);
+  }
   const p = join(WORKFLOW_DIR, `${name}.json`);
   if (!existsSync(p)) return c.json({ error: "not installed" }, 404);
   return c.body(await readFile(p, "utf8"), 200, { "content-type": "application/json" });
 });
 
 // Agent mode (experimental): a director that storyboards, then films after each approval
-agentRoutes(app, (id) => casts.get(id));
+agentRoutes(app, (id) => casts.get(id), (id) => clips.get(id));
 
 app.use("/luts/*", serveStatic({ root: LUT_DIR, rewriteRequestPath: (p) => p.replace(/^\/luts/, "") }));
 app.use("/media/*", serveStatic({ root: DATA_DIR, rewriteRequestPath: (p) => p.replace(/^\/media/, "") }));

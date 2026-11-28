@@ -55,7 +55,7 @@ export async function poster(video: string, out: string, at = 0.5): Promise<void
 export async function normalise(input: string, out: string): Promise<void> {
   await run("ffmpeg", [
     "-y", "-v", "error", "-i", input, "-t", "60",
-    "-vf", "scale='if(gt(iw,ih),trunc(min(1280,iw)/2)*2,-2)':'if(gt(iw,ih),-2,trunc(min(1280,ih)/2)*2)',fps='min(24,source_fps)',format=yuv420p",
+    "-vf", "scale='if(gt(iw,ih),trunc(min(1280,iw)/2)*2,-2)':'if(gt(iw,ih),-2,trunc(min(1280,ih)/2)*2)',format=yuv420p", "-fpsmax", "24",
     // a keyframe every half second keeps scrubbing and trim previews snappy
     "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-g", "12", "-keyint_min", "12", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out,
   ]);

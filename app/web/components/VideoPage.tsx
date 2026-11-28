@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ANGLE_VIEW, FRAME_MODELS, RESHOOT_ANGLES, nearestAngle, T2V_ASPECTS, frameLengths, frameModelUsd, snapSeconds, type CastCard, type Clip, type FrameModel, type Render, type ReshootAngle, type ReshootView, type T2vAspect, type T2vTake } from "../../server/shared";
+import { ANGLE_VIEW, FRAME_MODELS, isLocalH3, RESHOOT_ANGLES, nearestAngle, T2V_ASPECTS, frameLengths, frameModelUsd, snapSeconds, type CastCard, type Clip, type FrameModel, type Render, type ReshootAngle, type ReshootView, type T2vAspect, type T2vTake } from "../../server/shared";
 import { estimateUsd, formatUsd } from "../../server/providers/pricing";
+import type { FeatureCheck } from "../../server/backend";
 import { api, type CatalogModel, type ModelOption, type Quality } from "../api";
 import { saveToPhotos } from "../save";
 import { ANGLE_ICON, Icon } from "./AngleIcons";
@@ -13,6 +14,9 @@ export type EditTool = "extend" | "reshoot";
 
 const MAX_REFS = 4;
 const MODEL_LINE: Record<FrameModel, string> = {
+  "native-h3": "Your own ComfyUI. FL2VA endpoint frames or Ref2VA cast, prop and video references.",
+  "dmd-h3": "Pruned DMD adapter. Eight Euler steps on your ComfyUI.",
+  "lightx2v-h3": "LightX2V adapter. Eight steps with endpoint frames, four with references.",
   "pika-h3": "Your own ComfyUI (LOCAL). Text, frames or reference pictures, with sound, up to 15 s.",
   "seedance-2-5": "Text, frames and reference images, up to 30 s.",
   "seedance-2-0": "Steady, cinematic, up to 15 s and 4K.",
@@ -52,15 +56,36 @@ const HOW: Record<string, { title: string; line: string }[]> = {
 };
 
 // 0: open weights, no per-clip price
-const PIKA_LOCAL = "Pika H3 Flex runs on your own ComfyUI: switch Where it runs to LOCAL, or pick another model";
+const PIKA_LOCAL = "Select LOCAL to run H3 on your ComfyUI";
 
 /** Whether Pika H3 Flex can run (LOCAL is on); switches the form to it once when it becomes available. */
-function usePikaDefault(models: ModelOption[], setModel: (m: FrameModel) => void): boolean {
-  const local = models.some((m) => m.id === "pika:h3-flex" && m.available);
+function useLocalH3Default(models: ModelOption[], setModel: (m: FrameModel) => void): boolean {
+  const local = models.some((m) => m.id === "native:base");
   useEffect(() => {
-    if (local) setModel("pika-h3");
+    setModel(local ? "native-h3" : "seedance-2-5");
   }, [local]); // eslint-disable-line react-hooks/exhaustive-deps
   return local;
+}
+
+function useH3Readiness(local: boolean, models: ModelOption[]) {
+  const [features, setFeatures] = useState<FeatureCheck[]>([]);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    setError("");
+    if (local) api.backend().then(s => {
+      if (active) { setFeatures(s.features); setError(s.connected ? "" : "Cannot connect to your ComfyUI"); }
+    }).catch(() => { if (active) setError("Cannot check the adapters on your ComfyUI"); });
+    else setFeatures([]);
+    return () => { active = false; };
+  }, [local, models]);
+  return (model: FrameModel, references: boolean): string | null => {
+    if (!local || !isLocalH3(model)) return null;
+    const f = features.find(x => x.id === model + (references ? "-ref2va" : "-fl2va"));
+    if (error) return error;
+    if (!f) return "Checking the local H3 workflow";
+    return f.ok ? null : "Requires " + [...f.missingFiles, ...f.missingNodes, ...f.missingWorkflows].join(", ");
+  };
 }
 
 const usd = (n: number | null) => (n === null || n === 0 ? "" : ` · ${formatUsd(n)}`);
@@ -117,7 +142,7 @@ export function VideoPage(p: {
       <aside className="vp-panel">
         {/* every form stays mounted, so what you typed is still there when you come back */}
         <div style={{ display: p.sub === "create" ? "contents" : "none" }}>
-          <CreateForm images={p.images} onNewImage={p.onNewImage} models={p.models} apiMode={p.apiMode} say={p.say} onTake={added} />
+          <CreateForm clips={p.clips} images={p.images} onNewImage={p.onNewImage} models={p.models} apiMode={p.apiMode} say={p.say} onTake={added} />
         </div>
         <div style={{ display: p.sub === "edit" && p.tool === "extend" ? "contents" : "none" }}>
           <ExtendForm clip={p.clip} take={extendTake} models={p.models} onClearTake={() => setExtendTake(null)} onPickVideo={() => { setExtendTake(null); p.onPickVideo(); }} say={p.say} onTake={added} />
@@ -243,7 +268,7 @@ export function CatalogList({ list, current, onPick, title }: { list: { ready: b
   );
 }
 
-function CreateForm(p: { images: CastCard[]; onNewImage: (c: CastCard) => void; models: ModelOption[]; apiMode: boolean; say: (m: string) => void; onTake: (t: T2vTake) => void }) {
+function CreateForm(p: { clips: Clip[]; images: CastCard[]; onNewImage: (c: CastCard) => void; models: ModelOption[]; apiMode: boolean; say: (m: string) => void; onTake: (t: T2vTake) => void }) {
   const [model, setModel] = useState<FrameModel>("seedance-2-5");
   // any other model from the Comfy API catalog, picked from the full list
   const [other, setOther] = useState<CatalogModel | null>(null);
@@ -262,11 +287,17 @@ function CreateForm(p: { images: CastCard[]; onNewImage: (c: CastCard) => void; 
   const refFile = useRef<HTMLInputElement>(null);
 
   // Pika H3 Flex runs on your own ComfyUI only: the default when LOCAL is on
-  const local = usePikaDefault(p.models, setModel);
+  const local = useLocalH3Default(p.models, setModel);
+  const adapterIssue = useH3Readiness(local, p.models);
   // the catalog list only exists with the API switch on
   const picked = p.apiMode ? other : null;
   const m = FRAME_MODELS[model];
-  const frames = !!(start || end);
+  const h3 = !picked && isLocalH3(model);
+  const [h3Mode, setH3Mode] = useState<"frames" | "references">("frames");
+  const [refVideoId, setRefVideoId] = useState("");
+  const references = h3 && h3Mode === "references";
+  const maxRefs = h3 ? 9 : MAX_REFS;
+  const frames = !references && !!(start || end);
   // Pika H3 Flex, H3 and LTX 2.5 run frames and prompts alike as a workflow; Seedance without frames goes to the Comfy model router
   const workflow = !picked && (frames || !!m.text);
   const router = !picked && !workflow ? p.models.find((x) => x.available && ROUTER[model]?.test(x.id)) : undefined;
@@ -275,13 +306,17 @@ function CreateForm(p: { images: CastCard[]; onNewImage: (c: CastCard) => void; 
   const lengths = picked ? CATALOG_LENGTHS : frameLengths(model);
   const secs = picked ? lengths.reduce((b, x) => (Math.abs(x - seconds) < Math.abs(b - seconds) ? x : b)) : snapSeconds(model, Math.min(m.max, Math.max(m.min, seconds)));
   const pictures = [start?.id, end?.id, ...refs].filter((x): x is string => !!x);
+  const missingAdapter = adapterIssue(model, references);
   const blocked = picked
     ? null
-    : model === "pika-h3" && !local
+    : h3 && !local
     ? PIKA_LOCAL
+    : missingAdapter ? missingAdapter
+    : references && !refs.length && !refVideoId
+    ? "Select a reference picture or video"
     : m.needsStart && !start
     ? `${m.label} starts on a start frame: add one, or pick another model`
-    : m.text && end && !start
+    : !references && m.text && end && !start
       ? `${m.label} needs a start frame to go with the end frame`
       : !workflow && !router && p.models.length
         ? `${m.label} is not on your Comfy API account`
@@ -296,7 +331,7 @@ function CreateForm(p: { images: CastCard[]; onNewImage: (c: CastCard) => void; 
       else if (slot === "end") setEnd(card);
       else {
         p.onNewImage(card);
-        setRefs((xs) => (xs.length >= MAX_REFS ? xs : [...xs, card.id]));
+        setRefs((xs) => (xs.length >= maxRefs ? xs : [...xs, card.id]));
       }
     } catch (e) {
       p.say((e as Error).message);
@@ -312,7 +347,7 @@ function CreateForm(p: { images: CastCard[]; onNewImage: (c: CastCard) => void; 
       const take = picked
         ? await api.t2v({ prompt: prompt.trim(), imageIds: pictures.slice(0, MAX_REFS), model: `comfy:${picked.id}`, quality: q, seconds: secs, aspect, audio })
         : workflow
-        ? await api.frames({ prompt: prompt.trim(), startId: start?.id, endId: end?.id, refIds: model === "pika-h3" ? refs : undefined, model, quality: q, seconds: secs, aspect, audio })
+        ? await api.frames({ prompt: prompt.trim(), startId: references ? undefined : start?.id, endId: references ? undefined : end?.id, refIds: references ? refs : undefined, refVideoId: references && refVideoId ? refVideoId : undefined, model, quality: q, seconds: secs, aspect, audio })
         : await api.t2v({ prompt: prompt.trim(), imageIds: refs, model: router!.id, quality: q, seconds: secs, aspect, audio });
       p.onTake(take);
       p.say("Started. It shows in History.");
@@ -328,28 +363,47 @@ function CreateForm(p: { images: CastCard[]; onNewImage: (c: CastCard) => void; 
       <div className="vp-body">
         <ModelCard model={model} label={picked?.label} line={picked ? takesLine(picked) : undefined} open={picking} onChange={() => setPicking((x) => !x)}>
           {p.apiMode && <div className="vp-model-sep"><span>Tuned for MOGFIELD</span></div>}
-          {(Object.keys(FRAME_MODELS) as FrameModel[]).map((id) => (
+          {(Object.keys(FRAME_MODELS) as FrameModel[]).filter((id) => local ? isLocalH3(id) : !isLocalH3(id)).map((id) => (
             <button key={id} className={!picked && id === model ? "on" : ""} onClick={() => { setModel(id); setOther(null); setPicking(false); }}>
               <b>{FRAME_MODELS[id].label}</b><small>{MODEL_LINE[id]}</small>
             </button>
           ))}
           {p.apiMode && <CatalogList title="All Comfy API video models" list={catalog} current={picked?.id ?? null} onPick={(x) => { setOther(x); setPicking(false); }} />}
         </ModelCard>
-        <div className="vp-frames">
+        {h3 && <div className="vp-chips"><Chips label="Shooting mode" value={h3Mode} options={["frames", "references"] as const} onChange={setH3Mode} show={(value) => value === "frames" ? "FL2VA · frames" : "Ref2VA · references"} /></div>}
+        {!references && <div className="vp-frames">
           <FrameSlot label="Start frame" card={start} busy={uploading === "start"} onPick={(f) => void upload(f, "start")} onClear={() => setStart(null)} />
           <FrameSlot label="End frame" card={end} busy={uploading === "end"} onPick={(f) => void upload(f, "end")} onClear={() => setEnd(null)} />
-        </div>
+        </div>}
+        {h3 && !references && p.images.length > 0 && (
+          <div className="vp-chips">
+            {(["start", "end"] as const).map((slot) => <label key={slot} className="vp-field">
+              <span className="vp-label">{slot === "start" ? "Opening" : "Closing"} image from library</span>
+              <select value={(slot === "start" ? start : end)?.id ?? ""} onChange={(e) => (slot === "start" ? setStart : setEnd)(p.images.find((x) => x.id === e.target.value) ?? null)}>
+                <option value="">Select image</option>
+                {p.images.map((img) => <option key={img.id} value={img.id}>{img.prompt || img.id}</option>)}
+              </select>
+            </label>)}
+          </div>
+        )}
+        {references && <label className="vp-field">
+          <span className="vp-label">Reference video · first 15 seconds</span>
+          <select value={refVideoId} onChange={(e) => setRefVideoId(e.target.value)}>
+            <option value="">None</option>
+            {p.clips.map((clip) => <option key={clip.id} value={clip.id}>{clip.name}</option>)}
+          </select>
+        </label>}
         {picked && !picked.inputs.includes("image") && pictures.length > 0 && <small className="vp-warn">{picked.label} takes text only: the pictures are left out.</small>}
         {picked && <small className="vp-hint">Runs on the Comfy API with its settings filled from the model's own schema. Comfy bills it at the model's own rate.</small>}
         {frames && !picked ? (
           <small className="vp-hint">{start && end ? "The video starts on the first picture and lands on the second." : start ? "The video starts on this picture." : "The video ends on this picture."} Shape comes from the frame.</small>
-        ) : (
+        ) : (!h3 || references) && (
           <div className="vp-refs">
-            <span className="vp-label">Reference images <small>(optional, up to {MAX_REFS})</small></span>
+            <span className="vp-label">Reference images <small>(optional, up to {maxRefs})</small></span>
             <div className="vp-ref-row">
               <button className="vp-ref add" onClick={() => refFile.current?.click()} disabled={uploading === "ref"} aria-label="Add a reference image">{uploading === "ref" ? "…" : "+"}</button>
-              {p.images.slice(0, 16).map((img) => (
-                <button key={img.id} className={`vp-ref ${refs.includes(img.id) ? "on" : ""}`} title={img.prompt} aria-pressed={refs.includes(img.id)} onClick={() => setRefs((xs) => (xs.includes(img.id) ? xs.filter((x) => x !== img.id) : xs.length >= MAX_REFS ? xs : [...xs, img.id]))}>
+              {p.images.map((img) => (
+                <button key={img.id} className={`vp-ref ${refs.includes(img.id) ? "on" : ""}`} title={img.prompt} aria-pressed={refs.includes(img.id)} onClick={() => setRefs((xs) => (xs.includes(img.id) ? xs.filter((x) => x !== img.id) : xs.length >= maxRefs ? xs : [...xs, img.id]))}>
                   <img src={img.url} alt={img.prompt} />
                   {refs.includes(img.id) && <span>{refs.indexOf(img.id) + 1}</span>}
                 </button>
@@ -366,14 +420,14 @@ function CreateForm(p: { images: CastCard[]; onNewImage: (c: CastCard) => void; 
           <Chips label="Length" value={secs} options={lengths} onChange={setSeconds} show={(x) => `${x}s`} />
           {(!frames || picked) && <Chips label="Aspect" value={aspect} options={Object.keys(T2V_ASPECTS) as T2vAspect[]} onChange={setAspect} />}
           <Chips label="Resolution" value={q} options={m.qualities} onChange={setQuality} />
-          {!picked && (model === "h3" || model === "pika-h3") ? (
+          {!picked && (model === "h3" || isLocalH3(model)) ? (
             <span className="vp-audio on" title={`${m.label} always makes sound`}>Audio always on</span>
           ) : picked && !picked.outputs.includes("audio") ? null : (
             <button className={`vp-audio ${audio ? "on" : ""}`} onClick={() => setAudio((x) => !x)} aria-pressed={audio}>Audio {audio ? "on" : "off"}</button>
           )}
         </div>
         {blocked && <small className="vp-warn">{blocked}</small>}
-        <OpenInComfy say={p.say} settings={() => ({ tool: "create", model: picked ? picked.id : model, prompt, quality: q, seconds: secs, aspect, audio, start: !!start, end: !!end, refs: refs.length })} />
+        <OpenInComfy say={p.say} settings={() => ({ tool: "create", model: picked ? picked.id : model, prompt, quality: q, seconds: secs, aspect, audio, start: !references && !!start, end: !references && !!end, refs: h3 && !references ? 0 : refs.length, refVideo: references && !!refVideoId })} />
       </div>
       <div className="vp-foot">
         <button className="vp-go" disabled={busy || !!blocked || !prompt.trim()} onClick={go}>{busy ? "Starting…" : `Generate${usd(cost)}`}</button>
@@ -399,8 +453,9 @@ function ExtendForm(p: { clip: Clip | null; take: T2vTake | null; models: ModelO
   const at = from === null || from > total ? total : from;
   useEffect(() => setFrom(null), [src?.url]);
 
-  const local = usePikaDefault(p.models, setModel);
-  const blocked = model === "pika-h3" && !local ? PIKA_LOCAL : null;
+  const local = useLocalH3Default(p.models, setModel);
+  const adapterIssue = useH3Readiness(local, p.models);
+  const blocked = isLocalH3(model) && !local ? PIKA_LOCAL : adapterIssue(model, false);
   const m = FRAME_MODELS[model];
   const q = (m.qualities as readonly string[]).includes(quality) ? quality : m.qualities[0];
   const secs = snapSeconds(model, Math.min(m.max, Math.max(m.min, seconds)));
@@ -441,7 +496,7 @@ function ExtendForm(p: { clip: Clip | null; take: T2vTake | null; models: ModelO
           </label>
         )}
         <ModelCard model={model} open={picking} onChange={() => setPicking((x) => !x)}>
-          {(Object.keys(FRAME_MODELS) as FrameModel[]).map((id) => (
+          {(Object.keys(FRAME_MODELS) as FrameModel[]).filter((id) => local ? isLocalH3(id) : !isLocalH3(id)).map((id) => (
             <button key={id} className={id === model ? "on" : ""} onClick={() => { setModel(id); setPicking(false); }}>
               <b>{FRAME_MODELS[id].label}</b><small>{MODEL_LINE[id]}</small>
             </button>
@@ -454,7 +509,7 @@ function ExtendForm(p: { clip: Clip | null; take: T2vTake | null; models: ModelO
         <div className="vp-chips">
           <Chips label="Duration" value={secs} options={lengths} onChange={setSeconds} show={(x) => `${x}s`} />
           <Chips label="Quality" value={q} options={m.qualities} onChange={setQuality} />
-          {model === "h3" || model === "pika-h3" ? (
+          {model === "h3" || isLocalH3(model) ? (
             <span className="vp-audio on" title={`${m.label} always makes sound`}>Audio always on</span>
           ) : (
             <button className={`vp-audio ${audio ? "on" : ""}`} onClick={() => setAudio((x) => !x)} aria-pressed={audio}>Audio {audio ? "on" : "off"}</button>
@@ -474,7 +529,7 @@ function ExtendForm(p: { clip: Clip | null; take: T2vTake | null; models: ModelO
 
 function ReshootForm(p: { clip: Clip | null; trim: Trim; models: ModelOption[]; onPickVideo: () => void; onStart: (o: { angle: ReshootAngle; view?: ReshootView; direction?: string; model: string; quality: Quality; trim?: Trim }) => Promise<void> }) {
   // models that take the whole take as a reference: Seedance, Wan 3.0, MiniMax H3 and, on LOCAL, Pika H3 Flex
-  const options = p.models.filter((m) => m.available && (/seedance/.test(m.id) || m.id.startsWith("refv:") || m.id === "pika:h3-flex"));
+  const options = p.models.filter((m) => m.available && (/seedance/.test(m.id) || m.id.startsWith("refv:") || m.id === "pika:h3-flex" || m.id === "native:base"));
   // a preset button, or null once the camera has been dragged to a free position
   const [preset, setPreset] = useState<ReshootAngle | null>("orbit_left");
   const [view, setView] = useState<ReshootView>(ANGLE_VIEW.orbit_left);
@@ -490,7 +545,7 @@ function ReshootForm(p: { clip: Clip | null; trim: Trim; models: ModelOption[]; 
   const angleName = preset ? RESHOOT_ANGLES[preset].label : "Custom angle";
   const [direction, setDirection] = useState("");
   const [modelId, setModelId] = useState("");
-  const model = options.find((m) => m.id === modelId) ?? options.find((m) => m.id === "pika:h3-flex") ?? options.find((m) => /2-0-260128/.test(m.id)) ?? options[0];
+  const model = options.find((m) => m.id === modelId) ?? options.find((m) => m.id === "native:base") ?? options.find((m) => m.id === "pika:h3-flex") ?? options.find((m) => /2-0-260128/.test(m.id)) ?? options[0];
   const [quality, setQuality] = useState<Quality>("480p");
   const q: Quality = model?.qualities.includes(quality) ? quality : (model?.qualities[0] ?? "480p");
   const [busy, setBusy] = useState(false);
@@ -540,7 +595,7 @@ function ReshootForm(p: { clip: Clip | null; trim: Trim; models: ModelOption[]; 
             <Chips label="Quality" value={q} options={model?.qualities ?? []} onChange={setQuality} />
           </div>
         ) : (
-          <small className="vp-warn">Re-shoot needs Seedance, Wan 3.0 or MiniMax H3 on the Comfy API. Add COMFY_API_KEY to app/.env.</small>
+          <small className="vp-warn">Connect your local H3 backend or select a supported hosted video model.</small>
         )}
         <OpenInComfy settings={() => ({ tool: "reshoot", model: model?.id, prompt: direction, quality: q, seconds, angle, aspect: p.clip && p.clip.width < p.clip.height ? "9:16" : "16:9" })} />
       </div>

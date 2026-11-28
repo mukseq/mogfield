@@ -300,7 +300,7 @@ export function ControlPanel(p: {
         )}
 
         {p.mode === "recast" && <DepthToggle on={p.useDepth} setOn={p.setUseDepth} />}
-        {p.mode === "recast" && !p.model.startsWith("h3:") && p.model !== "pika:h3-flex-swap" && p.useDepth && <BackgroundRow keep={p.keepBackground} setKeep={p.setKeepBackground} text={p.background} setText={p.setBackground} refs={mentionRefs} />}
+        {p.mode === "recast" && !p.model.startsWith("h3:") && p.model !== "pika:h3-flex-swap" && p.model !== "native:base-swap" && p.useDepth && <BackgroundRow keep={p.keepBackground} setKeep={p.setKeepBackground} text={p.background} setText={p.setBackground} refs={mentionRefs} />}
 
         {pro ? (
           <div className={`row-card prompt ${promptOn ? "open" : ""}`}>
@@ -359,7 +359,7 @@ export function ControlPanel(p: {
         <button className="generate" disabled={!p.clip || p.busy} onClick={p.onGenerate} title="Generate (G)">
           {p.busy ? "Working…" : p.mode === "recast" && p.costLabel ? `Generate · ${p.costLabel}` : "Generate"}
         </button>
-        <OpenInComfy settings={() => ({ tool: "swap", mode: p.mode, model: p.model, quality: p.quality, prompt: p.prompt, characters: p.casts.filter((c) => c.kind === "character").length || 1, seconds: p.trim.end - p.trim.start, aspect: p.clip && p.clip.width < p.clip.height ? "9:16" : "16:9" })} />
+        <OpenInComfy settings={() => ({ tool: "swap", lora: p.lora, mode: p.mode, model: p.model, quality: p.quality, prompt: p.prompt, characters: p.casts.filter((c) => c.kind === "character").length || 1, seconds: p.trim.end - p.trim.start, aspect: p.clip && p.clip.width < p.clip.height ? "9:16" : "16:9" })} />
         {p.mode === "recast" && (
           <button className="ghost prompt-only" onClick={p.onPromptOnly} disabled={!p.clip || p.busy}>
             Copy the prompt only (no generation)
